@@ -18,7 +18,8 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
   - `__init__.py`: add-on registration, properties, operators, sidebar panel, auto-sync.
 - `tools/`: test scripts, `shot_viz.py` (overlay screenshots) and the dev install scripts.
-- `docs/`: this page, [ARCHITECTURE.md](ARCHITECTURE.md) and [WORKFLOW.md](WORKFLOW.md).
+- `docs/`: this page and [ARCHITECTURE.md](ARCHITECTURE.md). User documentation (features, usage, the art
+  workflow) is in the [wiki](https://github.com/higepup/resobuild/wiki).
 
 Axis conversion, in short: Blender (right-handed, Z up) to Resonite (left-handed, Y up) is
 `(x, y, z) → (-x, z, -y)`, triangle winding reversed, UVs unchanged.
