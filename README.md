@@ -14,6 +14,7 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Pixel-art friendly:** textures set to *Closest* in Blender arrive Point-filtered and uncompressed. Flat
   shading, UV seams and per-face materials come through exactly.
 - **Materials:** Principled BSDF becomes `PBS_Metallic`; Emission (or the *Unlit* toggle) becomes `UnlitMaterial`;
+  *Transparent* gives alpha blending (opacity from the Principled Alpha value);
   *Cutout* gives alpha clipping.
 - **Colliders:** per object, a mesh or box collider. Objects named `*_col` are collision only.
 - **Chunking:** big meshes split into chunks in Resonite, so it can cull them. Edits re-send only the chunks they
@@ -61,7 +62,7 @@ Per object (sidebar, with the object selected):
 - **Collider:** None / Mesh / Box. For complex meshes, add a simplified `*_col` object instead.
 - **Chunk Size:** split the mesh into chunks of this size (0 means one mesh).
 - **Pixel-sharp textures:** sets the object's image textures to *Closest*.
-- Per material: **Unlit** and **Cutout**.
+- Per material: **Unlit**, **Cutout** and **Transparent**.
 
 ### Terrain
 

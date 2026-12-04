@@ -107,6 +107,65 @@ sc.evaluated_get(dg).to_mesh_clear()
 check("merge realizes all instances", ntri >= len(pts) * 6, (ntri, len(pts)))
 check("merged mesh carries the tree material", "Leaves" in mats_merged, mats_merged)
 
+url = next((a for a in args if a.startswith("ws://")), None)
+if url:  # live sync against Resonite: merged and instance modes, plus transparent water
+    from resobuild import sync, water
+    from resobuild.link import Link
+    world = bpy.data.collections.new("World")
+    bpy.context.scene.collection.children.link(world)
+    for o in (terrain, sc):
+        for c in o.users_collection:
+            c.objects.unlink(o)
+        world.objects.link(o)
+    water.add_water(bpy.context, terrain, -2.5)
+
+    def tree_of():
+        with Link(url) as link:
+            root = next(c for c in link.get_slot("Root", depth=1)["children"]
+                        if (c.get("name") or {}).get("value") == "ResoBuild: World")
+            return link.get_slot(root["id"], depth=-1, components=True)
+
+    def tagged(node, prefix, out=None):
+        out = [] if out is None else out
+        if (((node.get("tag") or {}).get("value")) or "").startswith(prefix):
+            out.append(node)
+        for ch in node.get("children") or []:
+            tagged(ch, prefix, out)
+        return out
+
+    def name(s):
+        return (s.get("name") or {}).get("value")
+
+    sc.reso_scatter.mode = "MERGE"
+    st = sync.sync(url, world)
+    print("merge sync:", st)
+    tree = tree_of()
+    mats = [name(s) for s in tagged(tree, "rb:mat:")]
+    check("merged scatter synced with the Leaves material", "Leaves" in mats, mats)
+    check("water material synced", "Water" in mats, mats)
+    wmat = next(s for s in tagged(tree, "rb:mat:") if name(s) == "Water")
+    bm = next(c for c in wmat["components"] if "PBS" in c["componentType"])["members"]["BlendMode"]["value"]
+    check("water is alpha-blended", bm == "Alpha", bm)
+    st = sync.sync(url, world)
+    check("no-op resync sends nothing", not st.get("chunks sent") and not st.get("meshes imported"), st)
+
+    sc.reso_scatter.mode = "INSTANCES"
+    st = sync.sync(url, world)
+    print("instances sync:", st)
+    insts = tagged(tree_of(), "rb:inst:")
+    now = instance_points()  # adding water moved the beach, so fewer grass faces than before
+    check("one slot per instance", len(insts) == len(now), (len(insts), len(now)))
+    used = {next(c for c in s["components"] if c["componentType"].endswith("MeshRenderer"))["members"]["Mesh"]["targetId"]
+            for s in insts}
+    check("instances share 2 mesh assets (one per tree)", len(used) == 2, len(used))
+    st = sync.sync(url, world)
+    check("instance no-op resync sends nothing", not st.get("instances sent") and not st.get("meshes imported"), st)
+    sc.reso_scatter.seed = 4
+    st = sync.sync(url, world)
+    print("reseed:", st)
+    check("reseed moves instances without new meshes", st.get("instances sent", 0) > 0 and not st.get("meshes imported"),
+          st)
+
 if preview:
     scene = bpy.context.scene
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))

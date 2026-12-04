@@ -25,6 +25,11 @@ def water_material(px: int = 16):
         bsdf = mat.node_tree.nodes.get("Principled BSDF")
         if bsdf:
             bsdf.inputs["Roughness"].default_value = 0.2
+            bsdf.inputs["Alpha"].default_value = 0.8
+    if "reso_alpha" in type(mat).bl_rna.properties:
+        mat.reso_alpha = True
+    else:
+        mat["reso_alpha"] = True
     return mat
 
 
