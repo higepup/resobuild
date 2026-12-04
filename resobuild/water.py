@@ -59,6 +59,7 @@ def add_water(context, terrain, level: float = -3.0, margin: float = 0.0, px: in
         obj.reso_chunk = cell
     else:
         obj["reso_chunk"] = cell
+    terrain["reso_water_level"] = float(level)  # scatter (Populate) keeps plants above it
     _set_beach(terrain, level)
     return obj
 
