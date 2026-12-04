@@ -77,5 +77,10 @@ if url:
     st = sync.sync(url, world)
     print(f"no-op sync: {st} ({time.perf_counter() - t:.1f} s)")
     check("no-op resync sends nothing", not st.get("chunks sent") and not st.get("meshes imported"), st)
+    t = time.perf_counter()
+    st = sync.sync(url, world)
+    print(f"no-op sync again: {st} ({time.perf_counter() - t:.1f} s)")
+    check("no-op resync of 1 km reuses everything in under 3 s", st.get("reused") == len(world.all_objects)
+          and time.perf_counter() - t < 3, st)
 
 print("RESULT", "PASS" if not failures else f"FAIL {failures}")

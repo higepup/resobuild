@@ -112,7 +112,8 @@ def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
         me.loop_triangles.foreach_get("loops", tri_loops)
         tri_mat = np.empty(ntri, np.int32)
         me.loop_triangles.foreach_get("material_index", tri_mat)
-        materials = list(me.materials)
+        # evaluated meshes list evaluated (copy-on-write) materials; the originals are what IDs and settings live on
+        materials = [m.original if m is not None else None for m in me.materials]
     finally:
         eval_obj.to_mesh_clear()
 

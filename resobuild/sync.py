@@ -95,6 +95,45 @@ def _set_uid(blk, value):
         blk["reso_uid"] = value
 
 
+# ---------------------------------------------------------------------------------------- change tracking
+# The add-on registers a depsgraph handler (note_updates) that records which objects changed since the last sync.
+# A sync then reuses what it sent last time for an object that hasn't changed, instead of converting its mesh
+# again, after checking that the world still holds exactly those slots. Without the handler (plain scripts that
+# don't register the add-on) every sync converts everything.
+_tracking = False
+_dirty: set[str] = set()                # uids of objects whose geometry or settings changed since the last sync
+_CACHE: dict[tuple, dict] = {}          # (url, collection) -> {"root": slot id, "objs": {uid: entry}}
+
+
+def note_updates(depsgraph):
+    """Depsgraph handler body: mark objects whose geometry, data or properties changed. Pure transform changes
+    don't count: transforms are compared on every sync anyway."""
+    for u in depsgraph.updates:
+        idb = u.id
+        if isinstance(idb, bpy.types.Object):
+            if u.is_updated_transform and not u.is_updated_geometry:
+                continue
+            _mark(idb.original)
+        elif isinstance(idb, (bpy.types.Mesh, bpy.types.Curve)):
+            data = idb.original
+            for o in bpy.data.objects:
+                if o.data == data:
+                    _mark(o)
+
+
+def _mark(obj):
+    uid = convert.setting(obj, "reso_uid", "")
+    if uid:
+        _dirty.add(uid)
+
+
+def set_tracking(on: bool):
+    global _tracking
+    _tracking = on
+    _dirty.clear()
+    _CACHE.clear()
+
+
 # ---------------------------------------------------------------------------------------- syncer
 # Reference lists (MeshRenderer.Materials): Resonite 2026.11 / ResoniteLink 0.13 sets each element's target when
 # the list is sent with the component, even when the target is created earlier in the same batch. Older builds left
@@ -136,7 +175,11 @@ class Syncer:
         self.pending_textures: list[tuple[str, dict]] = []
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
                                      "chunks sent", "instances sent", "meshes imported", "textures imported",
-                                     "materials changed")}
+                                     "materials changed", "reused")}
+        self.cache: dict | None = None   # uid -> entry from the last sync of this collection (None: no reuse)
+        self.new_cache: dict = {}
+        self.dirty: set = set()
+        self._cur_meshes = None
 
     # ------------------------------------------------------------------ helpers
     def known_members(self, type_name: str) -> set[str]:
@@ -284,6 +327,8 @@ class Syncer:
     def mesh(self, data: convert.MeshData, name: str) -> str:
         tag = f"rb:mesh:{data.digest[:16]}"
         self.used.add(tag)
+        if getattr(self, "_cur_meshes", None) is not None:
+            self._cur_meshes.add(tag)
         if tag not in self.meshes:
             slot = self.q.add_slot(self.mesh_root["id"], name, tag=tag)
             members = self._filter("StaticMesh", {"URL": uri("")})  # URL filled in by flush()
@@ -303,6 +348,7 @@ class Syncer:
                     root_id = ch["id"]
                 else:  # milestone-1 build or a stray slot with our name: start over
                     self.q.remove_slot(ch["id"])
+        self.root_existed = root_id is not None
         if root_id is None:
             self.root = {"id": self.q.add_slot("Root", name, tag="rb:root"), "children": []}
         else:
@@ -410,6 +456,30 @@ class Syncer:
         """Queue the slot changes for one object; component rebuilds go to self.jobs for later."""
         local = parent_world.inverted() @ obj.matrix_world if parent_world is not None else obj.matrix_world
         pos, rot, sca = convert.transform(local)
+        active = not obj.hide_render
+
+        # unchanged since the last sync, and the world still holds what we sent: reuse it, convert nothing
+        settings = self._settings_key(obj)
+        slot = self.objects.get(uid)
+        entry = self.cache.get(uid) if self.cache is not None else None
+        if (entry is not None and not force and uid not in self.dirty and entry["settings"] == settings
+                and slot is not None and self._world_matches(slot, entry)
+                and all(t in self.meshes for t in entry["meshes"])
+                and not any(u in self.mats_replaced for u in entry["mat_uids"])):
+            sid = slot["id"]
+            changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id)
+            if changes:
+                self.q.update_slot(sid, **changes)
+                self.stats["updated"] += 1
+            else:
+                self.stats["unchanged"] += 1
+            self.used.update(entry["meshes"])
+            self.new_cache[uid] = entry
+            self.stats["reused"] += 1
+            return sid
+        self._cur_meshes, self._cur_mats = set(), set()
+        cur_chunks, cur_insts = {}, {}
+
         arrays = None
         if obj.type in ("MESH", "CURVE", "SURFACE", "META", "FONT"):
             arrays = convert.mesh_arrays(obj, depsgraph)
@@ -424,9 +494,8 @@ class Syncer:
         config = _h(mesh_tag, [mat_uids.get(m, "default") for m in mats], collision_only, kind, box,
                     chunk if chunked else 0)
         tag = f"rb:obj:{uid}:{config}"
-        active = not obj.hide_render
+        self._cur_mats.update(mat_uids.get(m, "default") for m in mats)
 
-        slot = self.objects.get(uid)
         if slot is None:
             sid = self.q.add_slot(parent_slot_id, obj.name, position=pos, rotation=rot, scale=sca,
                                   active=active, tag=tag)
@@ -434,17 +503,7 @@ class Syncer:
             rebuild = True
         else:
             sid = slot["id"]
-            changes = {}
-            if _val(slot, "name") != obj.name:
-                changes["name"] = obj.name
-            if _val(slot, "isActive") != active:
-                changes["isActive"] = active
-            for key, want, axes in (("position", pos, "xyz"), ("rotation", rot, "xyzw"), ("scale", sca, "xyz")):
-                have = _val(slot, key) or {}
-                if any(abs(have.get(a, 0) - w) > EPS for a, w in zip(axes, want)):
-                    changes[key] = want
-            if self.parent_of.get(sid) != parent_slot_id:
-                changes["parent"] = parent_slot_id
+            changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id)
             rebuild = _tag(slot) != tag or force or self._stale(mats, mat_uids, data)
             if rebuild:
                 changes["tag"] = tag
@@ -478,6 +537,9 @@ class Syncer:
             ctag = f"rb:chunk:{key}:" + _h(piece.digest[:16], [mat_uids.get(m, "default") for m in cmats],
                                           collision_only, kind, [d.digest[:16] for d, _ in lods], cull,
                                           [[mat_uids.get(m, "default") for m in lm] for _, lm in lods])
+            cur_chunks[key] = [ctag, 0 if collision_only else len(lods)]  # LOD slots exist only with renderers
+            self._cur_mats.update(mat_uids.get(m, "default") for m in cmats)
+            self._cur_mats.update(mat_uids.get(m, "default") for _, lm in lods for m in lm)
             old = old_chunks.get(key)
             self.mesh(piece, f"{obj.name} {key}")
             for n, (ld, _) in enumerate(lods, start=1):
@@ -508,6 +570,8 @@ class Syncer:
             ipos, irot, isca = convert.transform(inv @ mw)
             itag = f"rb:inst:{n}:" + _h(sdata.digest[:16] if sdata else None,
                                        [mat_uids.get(m, "default") for m in smats], skind, sbox)
+            cur_insts[str(n)] = itag
+            self._cur_mats.update(mat_uids.get(m, "default") for m in smats)
             old = old_insts.get(str(n))
             if sdata:
                 self.mesh(sdata, src.name)
@@ -532,7 +596,49 @@ class Syncer:
         for key, old in old_insts.items():
             if int(key) >= len(insts):
                 self.q.remove_slot(old["id"])
+        self.new_cache[uid] = {"settings": settings, "tag": tag, "chunks": cur_chunks, "insts": cur_insts,
+                               "meshes": sorted(self._cur_meshes), "mat_uids": sorted(self._cur_mats)}
+        self._cur_meshes = None
         return sid
+
+    @staticmethod
+    def _settings_key(obj):
+        """Everything besides geometry that decides what an object syncs as; cheap to read every sync."""
+        sc = getattr(obj, "reso_scatter", None)
+        scat = [sc.mode, sc.collection.name if sc.collection else ""] if sc is not None and sc.terrain else None
+        return [obj.type, obj.name.lower().endswith("_col"), str(convert.setting(obj, "reso_collider", "none")),
+                float(convert.setting(obj, "reso_chunk", 0.0) or 0.0), int(convert.setting(obj, "reso_lod", 0) or 0),
+                round(float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0), 6),
+                [s.material.name if s.material else "" for s in obj.material_slots], scat]
+
+    @staticmethod
+    def _world_matches(slot, entry):
+        """The world still holds the slots this object sent last time (nobody deleted or replaced them)."""
+        if _tag(slot) != entry["tag"]:
+            return False
+        chunks, insts = {}, {}
+        for c in slot.get("children") or []:
+            t = _tag(c)
+            if t.startswith("rb:chunk:"):
+                lods = sum(1 for g in c.get("children") or [] if _tag(g).startswith("rb:lod:"))
+                chunks[t.split(":")[2]] = [t, lods]
+            elif t.startswith("rb:inst:"):
+                insts[t.split(":")[2]] = t
+        return chunks == entry["chunks"] and insts == entry["insts"]
+
+    def _slot_changes(self, slot, name, pos, rot, sca, active, parent_slot_id):
+        changes = {}
+        if _val(slot, "name") != name:
+            changes["name"] = name
+        if _val(slot, "isActive") != active:
+            changes["isActive"] = active
+        for key, want, axes in (("position", pos, "xyz"), ("rotation", rot, "xyzw"), ("scale", sca, "xyz")):
+            have = _val(slot, key) or {}
+            if any(abs(have.get(a, 0) - w) > EPS for a, w in zip(axes, want)):
+                changes[key] = want
+        if self.parent_of.get(slot["id"]) != parent_slot_id:
+            changes["parent"] = parent_slot_id
+        return changes
 
     def _source(self, src, depsgraph):
         """Mesh data, materials, collider kind and box of an instanced source object (cached per sync)."""
@@ -572,6 +678,10 @@ class Syncer:
         self.mats_replaced: set[str] = set()
         self.jobs: list[_Job] = []
         self.load(collection.name)
+        cache_key = (self.link.url, collection.name)
+        prev = _CACHE.get(cache_key)
+        if _tracking and prev and self.root_existed and prev["root"] == self.root["id"]:
+            self.cache = prev["objs"]
 
         objs = [o for o in collection.all_objects]
         obj_uids = ensure_uids(objs)
@@ -629,15 +739,24 @@ class Syncer:
             if f"rb:mat:{uid}" not in self.used and uid not in self.mats_replaced:
                 self.q.remove_slot(s["id"])
         self.flush()
+        if _tracking:  # remember what was sent; a root created just now has a client ID, so start fresh next time
+            _CACHE[cache_key] = {"root": self.root["id"] if self.root_existed else None, "objs": self.new_cache}
 
 
 def sync(url: str, collection=None, log=print, force=False) -> dict:
     collection = collection or bpy.context.scene.collection
-    depsgraph = bpy.context.evaluated_depsgraph_get()
+    depsgraph = bpy.context.evaluated_depsgraph_get()  # flushes pending updates into _dirty first
+    dirty = set(_dirty)
+    _dirty.clear()
     t0 = time.perf_counter()
-    with Link(url) as link:
-        s = Syncer(link, log)
-        s.run(collection, depsgraph, force)
+    try:
+        with Link(url) as link:
+            s = Syncer(link, log)
+            s.dirty = dirty
+            s.run(collection, depsgraph, force)
+    except BaseException:
+        _dirty.update(dirty)  # nothing was confirmed: keep them dirty for the next try
+        raise
     stats = {k: v for k, v in s.stats.items() if v}
     stats["seconds"] = round(time.perf_counter() - t0, 2)
     return stats
