@@ -6,7 +6,7 @@ name = "ResoBuild"
 tagline = "Build low-poly pixel-art worlds and sync them live into Resonite"
 maintainer = "higepup"
 type = "add-on"
-website = "https://github.com/higepup/resonite-world-making"
+website = "https://github.com/higepup/resobuild"
 tags = ["Import-Export", "Mesh", "Game Engine"]
 
 blender_version_min = "4.2.0"
