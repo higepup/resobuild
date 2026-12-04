@@ -21,6 +21,7 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Terrain generator:** a sculptable terrain with noise height, terraces, flat shading, pixel-consistent UVs on
   slopes and cliffs, and rule-based surface layers (grass, dirt, sand, snow, rock by height, slope and masks).
   Every parameter stays live in Blender.
+- **Water:** a chunked pixel-water plane at any level; the beach follows the water line.
 - **Scatter layers:** place trees, rocks or any collection over a terrain by surface layer, height, slope and
   masks, with Poisson spacing, clustering and random scale and rotation.
 - Shared meshes, materials and textures are imported once and reused.
@@ -100,3 +101,8 @@ over it:
 - **Sync As:** *Merged* (one chunked mesh, fastest in Resonite) or *Instances* (one slot per object)
 
 Each scatter layer is its own object, so you can stack layers (forest, rocks, grass tufts) on one terrain.
+
+### Water
+
+With a terrain selected, **Add Water** adds a pixel-water plane at the chosen level, chunked like the terrain,
+and moves the terrain's *Sand* layer to the water line.
