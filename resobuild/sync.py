@@ -95,42 +95,87 @@ def _set_uid(blk, value):
 
 
 # ---------------------------------------------------------------------------------------- syncer
+# Reference lists (MeshRenderer.Materials): Resonite 2026.11 / ResoniteLink 0.13 sets each element's target when
+# the list is sent with the component, even when the target is created earlier in the same batch. Older builds left
+# new elements with a null target; set this to True for a second batched pass that sets targets by element ID.
+REF_LIST_TWO_PASS = False
+
+
+def _ref_list(targets: list[str]) -> dict:
+    return {"$type": "list", "elements": [ref(t) for t in targets]}
+
+
+class _Job:
+    """Components to (re)build on one slot once the objects pass has decided what changes."""
+    __slots__ = ("sid", "fetch", "data", "mats", "kind", "collision_only", "box", "existing")
+
+    def __init__(self, sid, fetch, data, mats, kind, collision_only, box):
+        self.sid, self.fetch, self.data, self.mats = sid, fetch, data, mats
+        self.kind, self.collision_only, self.box = kind, collision_only, box
+        self.existing: list = []
+
+
 class Syncer:
+    """One sync. Each phase (load, assets, objects, garbage collection) queues its slot and component operations
+    in self.q and sends them as dataModelOperationBatch messages at its end, so round trips stay constant as the
+    world grows. New slots and components get client-assigned IDs, so operations can reference them in the same
+    batch. Asset imports can't be batched; they are pipelined instead."""
+
     def __init__(self, link: Link, log=print):
         self.link = link
         self.log = log
+        self.q = link.queue()
         self.members_cache: dict[str, set[str]] = {}
         self.missing: set = set()
+        self.ref_lists: list[tuple[str, str, list[str]]] = []
+        self.pending_meshes: list[tuple[convert.MeshData, dict]] = []
+        self.pending_textures: list[tuple[str, dict]] = []
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
                                      "chunks sent", "meshes imported", "textures imported", "materials changed")}
 
     # ------------------------------------------------------------------ helpers
-    def add(self, slot: str, type_name: str, members: dict | None = None) -> str:
-        """Add a component; set only the members this Resonite build has (unknown ones are reported once)."""
-        cid = self.link.add_component(slot, type_name)
+    def known_members(self, type_name: str) -> set[str]:
+        """Member names of a component type in this Resonite build, asked once per type."""
         if type_name not in self.members_cache:
-            self.members_cache[type_name] = set(self.link.get_component(cid).get("members", {}))
-        if members:
-            self.set_members(cid, type_name, members)
-        return cid
+            known = self.link.component_members(type_name)
+            if known is None:  # no reflection: add one to a scratch slot, read it, remove it (one batch)
+                q = self.link.queue()
+                sid = q.add_slot("Root", "ResoBuild probe", active=False)
+                k = q.get_component(q.add_component(sid, type_name))
+                q.remove_slot(sid)
+                known = set(q.flush()[k]["data"].get("members", {}))
+            self.members_cache[type_name] = known
+        return self.members_cache[type_name]
 
-    def set_members(self, cid: str, type_name: str, members: dict):
-        known = self.members_cache.get(type_name)
-        if known is None:
-            known = self.members_cache[type_name] = set(self.link.get_component(cid).get("members", {}))
-        ok = {k: v for k, v in members.items() if k in known}
+    def _filter(self, type_name: str, members: dict) -> dict:
+        """Only the members this Resonite build has (unknown ones are reported once)."""
+        known = self.known_members(type_name)
         for k in members.keys() - known:
             if (type_name, k) not in self.missing:
                 self.missing.add((type_name, k))
                 self.log(f"note: {type_name} has no member {k!r}; skipped")
+        return {k: v for k, v in members.items() if k in known}
+
+    def add(self, slot: str, type_name: str, members: dict | None = None) -> str:
+        """Queue a component with its members set; returns its (client-assigned) id."""
+        ok = self._filter(type_name, members or {})
+        return self.q.add_component(slot, type_name, ok or None)
+
+    def set_members(self, cid: str, type_name: str, members: dict):
+        ok = self._filter(type_name, members)
         if ok:
-            self.link.update_component(cid, ok)
+            self.q.update_component(cid, ok)
+
+    def set_ref_list(self, cid: str, field: str, targets: list[str]):
+        self.q.update_component(cid, {field: _ref_list(targets)})
+        if REF_LIST_TWO_PASS and targets:
+            self.ref_lists.append((cid, field, targets))
 
     def child_by_tag(self, parent: dict, tag: str, name: str) -> dict:
         for ch in parent.get("children") or []:
             if _tag(ch) == tag:
                 return ch
-        sid = self.link.add_slot(parent["id"], name, tag=tag)
+        sid = self.q.add_slot(parent["id"], name, tag=tag)
         node = {"id": sid, "tag": {"value": tag}, "children": [], "components": []}
         if parent.get("children") is None:
             parent["children"] = []
@@ -141,6 +186,35 @@ class Syncer:
     def component(slot: dict, short: str):
         return next((c for c in slot.get("components") or [] if _short(c.get("componentType", "")) == short), None)
 
+    def flush(self):
+        """Import queued assets (pipelined), fill in their URLs, then send the queued operations."""
+        if self.pending_textures:
+            urls = [r["assetURL"] for r in self.link.pipeline(
+                [({"$type": "importTexture2DFile", "filePath": p}, None) for p, _ in self.pending_textures])]
+            for (_, members), url in zip(self.pending_textures, urls):
+                members["URL"] = uri(url)
+            self.pending_textures = []
+        if self.pending_meshes:
+            urls = self.link.import_meshes_raw([(d.header, d.payload) for d, _ in self.pending_meshes])
+            for (_, members), url in zip(self.pending_meshes, urls):
+                members["URL"] = uri(url)
+            self.pending_meshes = []
+        self.q.flush()
+
+    def fill_ref_lists(self):
+        """Second pass for reference lists: read the new elements' IDs, then set each target by element ID."""
+        if not self.ref_lists:
+            return
+        q = self.link.queue()
+        idx = [q.get_component(cid) for cid, _, _ in self.ref_lists]
+        res = q.flush()
+        for (cid, field, targets), k in zip(self.ref_lists, idx):
+            els = res[k]["data"]["members"][field]["elements"]
+            self.q.update_component(cid, {field: {"$type": "list", "elements": [
+                {"$type": "reference", "id": e["id"], "targetId": t} for e, t in zip(els, targets)]}})
+        self.ref_lists = []
+        self.q.flush()
+
     # ------------------------------------------------------------------ assets
     def texture(self, img, point: bool) -> str:
         path = convert.image_file(img)
@@ -148,15 +222,16 @@ class Syncer:
         self.used.add(tag)
         if tag in self.textures:
             return self.textures[tag]
-        slot = self.link.add_slot(self.tex_root["id"], img.name, tag=tag)
-        url = self.link.import_texture_file(path)
-        cid = self.add(slot, "StaticTexture2D", {
-            "URL": uri(url),
+        slot = self.q.add_slot(self.tex_root["id"], img.name, tag=tag)
+        members = self._filter("StaticTexture2D", {
+            "URL": uri(""),  # filled in by flush() once the import returns
             "FilterMode": enum_n("Point" if point else "Bilinear", "TextureFilterMode"),
             "Uncompressed": b(point),  # block compression smears pixel art
             "WrapModeU": enum("Repeat", "TextureWrapMode"),
             "WrapModeV": enum("Repeat", "TextureWrapMode"),
         })
+        cid = self.q.add_component(slot, "StaticTexture2D", members)
+        self.pending_textures.append((path, members))
         self.textures[tag] = cid
         self.stats["textures imported"] += 1
         return cid
@@ -184,14 +259,14 @@ class Syncer:
         if slot and comp:
             if _tag(slot) != tag:
                 self.set_members(comp["id"], type_name, members)
-                self.link.update_slot(slot["id"], tag=tag, name=info.name)
+                self.q.update_slot(slot["id"], tag=tag, name=info.name)
                 self.stats["materials changed"] += 1
             cid = comp["id"]
         else:
             if slot:  # type flipped: replace the slot; objects using it get their renderers refreshed
-                self.link.remove_slot(slot["id"])
+                self.q.remove_slot(slot["id"])
                 self.mats_replaced.add(uid)
-            sid = self.link.add_slot(self.mat_root["id"], info.name, tag=tag)
+            sid = self.q.add_slot(self.mat_root["id"], info.name, tag=tag)
             cid = self.add(sid, type_name, members)
             self.stats["materials changed"] += 1
         self.mat_done[uid] = cid
@@ -204,9 +279,10 @@ class Syncer:
         tag = f"rb:mesh:{data.digest[:16]}"
         self.used.add(tag)
         if tag not in self.meshes:
-            url = self.link.import_mesh_raw(data.header, data.payload)
-            slot = self.link.add_slot(self.mesh_root["id"], name, tag=tag)
-            self.meshes[tag] = self.add(slot, "StaticMesh", {"URL": uri(url)})
+            slot = self.q.add_slot(self.mesh_root["id"], name, tag=tag)
+            members = self._filter("StaticMesh", {"URL": uri("")})  # URL filled in by flush()
+            self.meshes[tag] = self.q.add_component(slot, "StaticMesh", members)
+            self.pending_meshes.append((data, members))
             self.stats["meshes imported"] += 1
         return self.meshes[tag]
 
@@ -220,10 +296,11 @@ class Syncer:
                 if _tag(ch) == "rb:root":
                     root_id = ch["id"]
                 else:  # milestone-1 build or a stray slot with our name: start over
-                    self.link.remove_slot(ch["id"])
+                    self.q.remove_slot(ch["id"])
         if root_id is None:
-            root_id = self.link.add_slot("Root", name, tag="rb:root")
-        self.root = self.link.get_slot(root_id, depth=-1)
+            self.root = {"id": self.q.add_slot("Root", name, tag="rb:root"), "children": []}
+        else:
+            self.root = self.link.get_slot(root_id, depth=-1)
         if self.root.get("children") is None:
             self.root["children"] = []
         assets = self.child_by_tag(self.root, "rb:assets", "Assets")
@@ -258,25 +335,30 @@ class Syncer:
 
         for ch in self.root["children"]:
             walk(ch, self.root["id"])
+        self.flush()
 
     # ------------------------------------------------------------------ objects
-    # ------------------------------------------------------------------ objects
-    def _attach(self, sid, existing, data, mats, mat_uids, kind, collision_only, box):
+    def _attach(self, job: _Job, mat_uids):
         """(Re)create the ResoBuild-owned components on a slot; other components stay."""
-        for c in existing:
+        for c in job.existing:
             if _short(c.get("componentType", "")) in MANAGED:
-                self.link.remove_component(c["id"])
-        if data:
-            sm = self.mesh(data, "")
-            if not collision_only:
-                mr = self.add(sid, "MeshRenderer", {"Mesh": ref(sm)})
-                self.link.set_ref_list(mr, "Materials", [self.material(m, mat_uids.get(m, "default")) for m in mats])
-            if kind == "mesh":
-                self.add(sid, "MeshCollider", {"Mesh": ref(sm), "Type": enum("Static", "ColliderType"),
-                                               "CharacterCollider": b(True)})
-        if box:
-            self.add(sid, "BoxCollider", {"Size": f3(*box[0]), "Offset": f3(*box[1]),
-                                          "Type": enum("Static", "ColliderType"), "CharacterCollider": b(True)})
+                self.q.remove_component(c["id"])
+        if job.data:
+            sm = self.mesh(job.data, "")
+            if not job.collision_only:
+                targets = [self.material(m, mat_uids.get(m, "default")) for m in job.mats]
+                if REF_LIST_TWO_PASS:
+                    mr = self.add(job.sid, "MeshRenderer", {"Mesh": ref(sm)})
+                    self.set_ref_list(mr, "Materials", targets)
+                else:
+                    self.add(job.sid, "MeshRenderer", {"Mesh": ref(sm), "Materials": _ref_list(targets)})
+            if job.kind == "mesh":
+                self.add(job.sid, "MeshCollider", {"Mesh": ref(sm), "Type": enum("Static", "ColliderType"),
+                                                   "CharacterCollider": b(True)})
+        if job.box:
+            box = job.box
+            self.add(job.sid, "BoxCollider", {"Size": f3(*box[0]), "Offset": f3(*box[1]),
+                                              "Type": enum("Static", "ColliderType"), "CharacterCollider": b(True)})
 
     def _mats(self, obj, data):
         slots = obj.material_slots
@@ -288,6 +370,7 @@ class Syncer:
                 or (data is not None and f"rb:mesh:{data.digest[:16]}" not in self.meshes))
 
     def sync_object(self, obj, uid, parent_slot_id, parent_world, mat_uids, depsgraph, force):
+        """Queue the slot changes for one object; component rebuilds go to self.jobs for later."""
         local = parent_world.inverted() @ obj.matrix_world if parent_world is not None else obj.matrix_world
         pos, rot, sca = convert.transform(local)
         arrays = None
@@ -308,10 +391,10 @@ class Syncer:
 
         slot = self.objects.get(uid)
         if slot is None:
-            sid = self.link.add_slot(parent_slot_id, obj.name, position=pos, rotation=rot, scale=sca,
-                                     active=active, tag=tag)
+            sid = self.q.add_slot(parent_slot_id, obj.name, position=pos, rotation=rot, scale=sca,
+                                  active=active, tag=tag)
             self.stats["created"] += 1
-            rebuild, existing = True, []
+            rebuild = True
         else:
             sid = slot["id"]
             changes = {}
@@ -329,16 +412,15 @@ class Syncer:
             if rebuild:
                 changes["tag"] = tag
             if changes:
-                self.link.update_slot(sid, **changes)
+                self.q.update_slot(sid, **changes)
                 self.stats["updated"] += 1
             elif not rebuild:
                 self.stats["unchanged"] += 1
-            existing = self.link.get_slot(sid, depth=0, components=True).get("components") or [] if rebuild else []
 
         if data:
             self.mesh(data, obj.name)  # mark the content-addressed mesh used even when nothing changed
         if rebuild:
-            self._attach(sid, existing, data, mats, mat_uids, kind, collision_only, box)
+            self.jobs.append(_Job(sid, slot is not None, data, mats, kind, collision_only, box))
             if slot is not None:
                 self.stats["rebuilt"] += 1
 
@@ -353,18 +435,30 @@ class Syncer:
             old = old_chunks.get(key)
             self.mesh(piece, f"{obj.name} {key}")
             if old is None:
-                csid = self.link.add_slot(sid, f"{obj.name} {key}", tag=ctag)
-                self._attach(csid, [], piece, cmats, mat_uids, kind, collision_only, None)
+                csid = self.q.add_slot(sid, f"{obj.name} {key}", tag=ctag)
+                self.jobs.append(_Job(csid, False, piece, cmats, kind, collision_only, None))
                 self.stats["chunks sent"] += 1
             elif _tag(old) != ctag or force or self._stale(cmats, mat_uids, piece):
-                comps = self.link.get_slot(old["id"], depth=0, components=True).get("components") or []
-                self.link.update_slot(old["id"], tag=ctag)
-                self._attach(old["id"], comps, piece, cmats, mat_uids, kind, collision_only, None)
+                self.q.update_slot(old["id"], tag=ctag)
+                self.jobs.append(_Job(old["id"], True, piece, cmats, kind, collision_only, None))
                 self.stats["chunks sent"] += 1
         for key, old in old_chunks.items():
             if key not in pieces:
-                self.link.remove_slot(old["id"])
+                self.q.remove_slot(old["id"])
         return sid
+
+    def build_components(self, mat_uids):
+        """Read the current components of every existing slot being rebuilt (one batch), then queue the rebuilds."""
+        fetch = [j for j in self.jobs if j.fetch]
+        if fetch:
+            q = self.link.queue()
+            idx = [q.get_slot(j.sid, depth=0, components=True) for j in fetch]
+            res = q.flush()
+            for j, k in zip(fetch, idx):
+                j.existing = res[k]["data"].get("components") or []
+        for j in self.jobs:
+            self._attach(j, mat_uids)
+        self.jobs = []
 
     @staticmethod
     def _box(obj):
@@ -378,6 +472,7 @@ class Syncer:
         self.used: set[str] = set()
         self.mat_done: dict[str, str] = {}
         self.mats_replaced: set[str] = set()
+        self.jobs: list[_Job] = []
         self.load(collection.name)
 
         objs = [o for o in collection.all_objects]
@@ -385,10 +480,11 @@ class Syncer:
         mats = {s.material for o in objs for s in o.material_slots if s.material}
         mat_uids = ensure_uids(sorted(mats, key=lambda m: m.name))
         in_set = set(objs)
-        # materials first, so a material replaced because lit/unlit flipped is known before any object
+        # assets: materials first, so a material replaced because lit/unlit flipped is known before any object
         # decides whether its renderer needs rebuilding
         for m in sorted(mats, key=lambda m: m.name):
             self.material(m, mat_uids[m])
+        self.flush()
 
         def depth(o):
             d = 0
@@ -396,29 +492,31 @@ class Syncer:
                 o, d = o.parent, d + 1
             return d
 
+        # objects and chunks: slots first (new ones get client IDs, so children can name them as parent)
         slot_of: dict = {}
         for obj in sorted(objs, key=depth):
             parent = obj.parent if obj.parent in in_set else None
             slot_of[obj] = self.sync_object(obj, obj_uids[obj], slot_of[parent] if parent else self.root["id"],
                                             parent.matrix_world if parent else None, mat_uids, depsgraph, force)
+        self.build_components(mat_uids)
+        self.flush()
+        self.fill_ref_lists()
 
-        # deleted objects (their slots go, with anything parented under them)
+        # garbage collection: deleted objects (their slots go, with anything parented under them)
         live = set(obj_uids.values())
         for uid, slot in self.objects.items():
             if uid not in live:
-                try:
-                    self.link.remove_slot(slot["id"])
-                except LinkError:
-                    pass  # already gone with a removed parent
+                self.q.remove_slot(slot["id"], may_fail=True)  # may be gone already with a removed parent
                 self.stats["removed"] += 1
         # unused assets
         for container, prefix in ((self.tex_root, "rb:tex:"), (self.mesh_root, "rb:mesh:")):
             for s in container.get("children") or []:
                 if _tag(s).startswith(prefix) and _tag(s) not in self.used:
-                    self.link.remove_slot(s["id"])
+                    self.q.remove_slot(s["id"])
         for uid, s in self.materials.items():
             if f"rb:mat:{uid}" not in self.used and uid not in self.mats_replaced:
-                self.link.remove_slot(s["id"])
+                self.q.remove_slot(s["id"])
+        self.flush()
 
 
 def sync(url: str, collection=None, log=print, force=False) -> dict:
