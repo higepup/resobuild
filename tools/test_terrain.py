@@ -82,12 +82,13 @@ if url:
     tslot = next(c for c in tree["children"] if ((c.get("tag") or {}).get("value") or "").startswith("rb:obj:"))
     chunks = [c for c in tslot.get("children") or [] if c["tag"]["value"].startswith("rb:chunk:")]
     comps = sorted({x["componentType"].split(".")[-1] for c in chunks for x in c.get("components") or []})
-    check("16 chunk slots with renderer + mesh collider", len(chunks) == 16 and comps == ["MeshCollider", "MeshRenderer"],
+    check("16 chunk slots with renderer, mesh collider and LOD group",
+          len(chunks) == 16 and comps == ["LODGroup", "MeshCollider", "MeshRenderer"],
           (len(chunks), comps))
     meshes = next(c for c in tree["children"] if c["tag"]["value"] == "rb:assets")
     nmesh = sum(len(c.get("children") or []) for c in meshes.get("children") or []
                 if c["tag"]["value"] == "rb:meshes")
-    check("16 mesh assets (old corner meshes collected)", nmesh == 16, nmesh)
+    check("48 mesh assets: 16 chunks x 3 LOD levels (old corner meshes collected)", nmesh == 48, nmesh)
 
     terrain.reso_chunk = 0
     st = run("4 chunking off")

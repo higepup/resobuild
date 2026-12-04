@@ -117,7 +117,7 @@ def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
         eval_obj.to_mesh_clear()
 
     used = np.unique(tri_loops)
-    uniq, inverse = np.unique(corners[used], axis=0, return_inverse=True)
+    uniq, inverse = unique_rows(corners[used])
     loop_to_vtx = np.full(nl, -1, np.int32)
     loop_to_vtx[used] = inverse.reshape(-1)
     tris = loop_to_vtx[tri_loops].reshape(-1, 3)[:, [0, 2, 1]]  # reversed winding (mirror)
@@ -154,14 +154,31 @@ def pack(a: MeshArrays) -> MeshData:
     return MeshData(header, payload, mat_idx, digest, len(a.pos), int(len(a.tris)), a.materials)
 
 
+def unique_rows(a: np.ndarray, counts: bool = False):
+    """np.unique(a, axis=0, return_inverse=True) but much faster: rows are compared as raw bytes in one 1-D
+    sort. (Row order differs from axis=0, which nothing here relies on.)"""
+    a = np.ascontiguousarray(a)
+    if a.dtype.kind == "f":
+        a = a + a.dtype.type(0)  # -0.0 -> +0.0, so equal values have equal bytes
+    v = a.view(np.dtype((np.void, a.dtype.itemsize * a.shape[1]))).reshape(-1)
+    res = np.unique(v, return_inverse=True, return_counts=counts)
+    uniq = res[0].view(a.dtype).reshape(-1, a.shape[1])
+    return (uniq, res[1].reshape(-1)) + ((res[2],) if counts else ())
+
+
 def split(a: MeshArrays, size: float) -> dict[str, MeshArrays]:
     """Chunks of size x size metres on Resonite's ground plane (X/Z), by triangle centre. Keys "i_j"."""
     centre = a.pos[a.tris].mean(axis=1)
     ci = np.floor(centre[:, 0] / size).astype(np.int64)
     cj = np.floor(centre[:, 2] / size).astype(np.int64)
     out = {}
-    for i, j in sorted(set(zip(ci.tolist(), cj.tolist()))):
-        sel = (ci == i) & (cj == j)
+    order = np.lexsort((cj, ci))  # group triangles by chunk with one sort (not one full scan per chunk)
+    ci_s, cj_s = ci[order], cj[order]
+    starts = np.flatnonzero(np.r_[True, (ci_s[1:] != ci_s[:-1]) | (cj_s[1:] != cj_s[:-1])])
+    ends = np.r_[starts[1:], len(order)]
+    for s0, s1 in zip(starts, ends):
+        i, j = int(ci_s[s0]), int(cj_s[s0])
+        sel = np.sort(order[s0:s1])  # keep the original triangle order inside the chunk
         tris = a.tris[sel]
         verts, remap = np.unique(tris.reshape(-1), return_inverse=True)
         out[f"{i}_{j}"] = MeshArrays(
@@ -169,6 +186,47 @@ def split(a: MeshArrays, size: float) -> dict[str, MeshArrays]:
             col=None if a.col is None else a.col[verts], tris=remap.reshape(-1, 3).astype(np.int32),
             tri_mat=a.tri_mat[sel], materials=a.materials)
     return out
+
+
+def decimate(a: MeshArrays, q: float) -> MeshArrays:
+    """Coarser version for distant LODs: vertex clustering on a q-metre world-aligned grid, flat shaded.
+
+    Run it on the whole mesh *before* splitting into chunks: every chunk then sees the same cluster positions
+    along its borders, so neighbouring LOD chunks meet without cracks. Triangles that collapse are dropped;
+    surviving ones keep their material and their corners' UVs/colours."""
+    cid = np.floor(a.pos / q).astype(np.int64)
+    _, cluster, counts = unique_rows(cid, counts=True)
+    cluster = cluster.reshape(-1)
+    rep = np.zeros((len(counts), 3), np.float64)
+    np.add.at(rep, cluster, a.pos)
+    rep /= counts[:, None]
+    ct = cluster[a.tris]
+    keep = (ct[:, 0] != ct[:, 1]) & (ct[:, 1] != ct[:, 2]) & (ct[:, 0] != ct[:, 2])
+    tris_old, ct = a.tris[keep], ct[keep]
+    p = rep[ct]                                           # (n, 3 corners, 3)
+    n = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])    # front face normal (Resonite winding, like Unity)
+    ln = np.linalg.norm(n, axis=1)
+    ok = ln > 1e-9
+    p, n, tris_old = p[ok], n[ok] / ln[ok, None], tris_old[ok]
+    tri_mat = a.tri_mat[keep][ok]
+    corners = [p.reshape(-1, 3), np.repeat(n, 3, axis=0)]
+    if a.uv is not None:
+        corners.append(a.uv[tris_old].reshape(-1, 2))
+    if a.col is not None:
+        corners.append(a.col[tris_old].reshape(-1, 4))
+    flat = np.concatenate(corners, axis=1).astype(np.float32)
+    if len(flat) == 0:
+        return MeshArrays(pos=np.zeros((0, 3), np.float32), nor=np.zeros((0, 3), np.float32), uv=None, col=None,
+                          tris=np.zeros((0, 3), np.int32), tri_mat=np.zeros(0, np.int32), materials=a.materials)
+    uniq, inv = unique_rows(flat)
+    k = 6
+    uv = col = None
+    if a.uv is not None:
+        uv, k = uniq[:, 6:8], 8
+    if a.col is not None:
+        col = uniq[:, k:k + 4]
+    return MeshArrays(pos=uniq[:, 0:3], nor=uniq[:, 3:6], uv=uv, col=col,
+                      tris=inv.reshape(-1, 3).astype(np.int32), tri_mat=tri_mat, materials=a.materials)
 
 
 def mesh_from_object(obj, depsgraph) -> MeshData | None:

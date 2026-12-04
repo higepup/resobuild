@@ -273,6 +273,7 @@ def add_terrain(context, size=64.0, cell=1.0, chunk=16.0, px=16, height=20.0, te
             if val is not None:
                 mod[item.identifier] = val
     _set(obj, "reso_chunk", chunk)
+    _set(obj, "reso_lod", 2)  # coarser copies of each chunk for distance
     _set(obj, "reso_collider", "mesh")
     return obj
 

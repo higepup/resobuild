@@ -33,7 +33,8 @@ import bpy
 from . import convert
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f3, ref, uri
 
-MANAGED = ("MeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh")
+MANAGED = ("MeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
+LOD_SCREEN = (0.3, 0.1)  # screen-height fractions where LOD0 -> LOD1 and LOD1 -> LOD2 switch
 EPS = 1e-5
 
 
@@ -107,11 +108,14 @@ def _ref_list(targets: list[str]) -> dict:
 
 class _Job:
     """Components to (re)build on one slot once the objects pass has decided what changes."""
-    __slots__ = ("sid", "fetch", "data", "mats", "kind", "collision_only", "box", "existing")
+    __slots__ = ("sid", "fetch", "data", "mats", "kind", "collision_only", "box", "existing", "lods", "cull",
+                 "old_lod_slots")
 
-    def __init__(self, sid, fetch, data, mats, kind, collision_only, box):
+    def __init__(self, sid, fetch, data, mats, kind, collision_only, box, lods=(), cull=0.0, old_lod_slots=()):
         self.sid, self.fetch, self.data, self.mats = sid, fetch, data, mats
         self.kind, self.collision_only, self.box = kind, collision_only, box
+        self.lods, self.cull = list(lods), cull  # coarser (MeshData, mats) levels; cull below this screen size
+        self.old_lod_slots = list(old_lod_slots)
         self.existing: list = []
 
 
@@ -345,22 +349,43 @@ class Syncer:
         for c in job.existing:
             if _short(c.get("componentType", "")) in MANAGED:
                 self.q.remove_component(c["id"])
+        for old in job.old_lod_slots:
+            self.q.remove_slot(old)
         if job.data:
             sm = self.mesh(job.data, "")
+            collider_mesh = sm
             if not job.collision_only:
-                targets = [self.material(m, mat_uids.get(m, "default")) for m in job.mats]
-                if REF_LIST_TWO_PASS:
-                    mr = self.add(job.sid, "MeshRenderer", {"Mesh": ref(sm)})
-                    self.set_ref_list(mr, "Materials", targets)
-                else:
-                    self.add(job.sid, "MeshRenderer", {"Mesh": ref(sm), "Materials": _ref_list(targets)})
+                mr = self._renderer(job.sid, sm, job.mats, mat_uids)
+                levels = [[mr]]
+                for n, (ldata, lmats) in enumerate(job.lods, start=1):
+                    lsm = self.mesh(ldata, "")
+                    lsid = self.q.add_slot(job.sid, f"LOD{n}", tag=f"rb:lod:{n}")
+                    levels.append([self._renderer(lsid, lsm, lmats, mat_uids)])
+                    collider_mesh = lsm  # collide with the coarsest level: much cheaper, same footprint
+                if job.lods or job.cull > 0:
+                    lod_elements = []
+                    for n, renderers in enumerate(levels):
+                        last = n == len(levels) - 1
+                        screen = job.cull if last else LOD_SCREEN[min(n, len(LOD_SCREEN) - 1)]
+                        lod_elements.append({"$type": "syncObject", "members": {
+                            "ScreenRelativeTransitionHeight": f(screen),
+                            "Renderers": {"$type": "list", "elements": [ref(r) for r in renderers]}}})
+                    self.add(job.sid, "LODGroup", {"LODs": {"$type": "list", "elements": lod_elements}})
             if job.kind == "mesh":
-                self.add(job.sid, "MeshCollider", {"Mesh": ref(sm), "Type": enum("Static", "ColliderType"),
+                self.add(job.sid, "MeshCollider", {"Mesh": ref(collider_mesh), "Type": enum("Static", "ColliderType"),
                                                    "CharacterCollider": b(True)})
         if job.box:
             box = job.box
             self.add(job.sid, "BoxCollider", {"Size": f3(*box[0]), "Offset": f3(*box[1]),
                                               "Type": enum("Static", "ColliderType"), "CharacterCollider": b(True)})
+
+    def _renderer(self, sid, sm, mats, mat_uids):
+        targets = [self.material(m, mat_uids.get(m, "default")) for m in mats]
+        if REF_LIST_TWO_PASS:
+            mr = self.add(sid, "MeshRenderer", {"Mesh": ref(sm)})
+            self.set_ref_list(mr, "Materials", targets)
+            return mr
+        return self.add(sid, "MeshRenderer", {"Mesh": ref(sm), "Materials": _ref_list(targets)})
 
     def _mats(self, obj, data):
         """Material per submesh: the object's slot when it has one, else the evaluated mesh's own (merged scatter
@@ -440,19 +465,33 @@ class Syncer:
         old_chunks = {_tag(c).split(":")[2]: c for c in (slot or {}).get("children") or []
                       if _tag(c).startswith("rb:chunk:")}
         pieces = {k: convert.pack(v) for k, v in convert.split(arrays, chunk).items()} if chunked else {}
+        # LODs: decimate the whole mesh first (crack-free chunk borders), then split it like the full mesh
+        levels = int(convert.setting(obj, "reso_lod", 0) or 0) if chunked else 0
+        cull = float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0) if chunked else 0.0
+        lod_pieces = []
+        for n in range(1, levels + 1):
+            coarse = convert.decimate(arrays, chunk / (8 / (2 ** (n - 1))))  # chunk/8, then chunk/4
+            lod_pieces.append({k: convert.pack(v) for k, v in convert.split(coarse, chunk).items() if len(v.tris)})
         for key, piece in pieces.items():
             cmats = self._mats(obj, piece)
+            lods = [(lp[key], self._mats(obj, lp[key])) for lp in lod_pieces if key in lp]
             ctag = f"rb:chunk:{key}:" + _h(piece.digest[:16], [mat_uids.get(m, "default") for m in cmats],
-                                          collision_only, kind)
+                                          collision_only, kind, [d.digest[:16] for d, _ in lods], cull,
+                                          [[mat_uids.get(m, "default") for m in lm] for _, lm in lods])
             old = old_chunks.get(key)
             self.mesh(piece, f"{obj.name} {key}")
+            for n, (ld, _) in enumerate(lods, start=1):
+                self.mesh(ld, f"{obj.name} {key} LOD{n}")
             if old is None:
                 csid = self.q.add_slot(sid, f"{obj.name} {key}", tag=ctag)
-                self.jobs.append(_Job(csid, False, piece, cmats, kind, collision_only, None))
+                self.jobs.append(_Job(csid, False, piece, cmats, kind, collision_only, None, lods, cull))
                 self.stats["chunks sent"] += 1
-            elif _tag(old) != ctag or force or self._stale(cmats, mat_uids, piece):
+            elif _tag(old) != ctag or force or self._stale(cmats, mat_uids, piece) or \
+                    any(self._stale(lm, mat_uids, ld) for ld, lm in lods):
                 self.q.update_slot(old["id"], tag=ctag)
-                self.jobs.append(_Job(old["id"], True, piece, cmats, kind, collision_only, None))
+                old_lods = [c["id"] for c in old.get("children") or [] if _tag(c).startswith("rb:lod:")]
+                self.jobs.append(_Job(old["id"], True, piece, cmats, kind, collision_only, None, lods, cull,
+                                      old_lods))
                 self.stats["chunks sent"] += 1
         for key, old in old_chunks.items():
             if key not in pieces:
