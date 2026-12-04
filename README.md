@@ -21,6 +21,8 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Terrain generator:** a sculptable terrain with noise height, terraces, flat shading, pixel-consistent UVs on
   slopes and cliffs, and rule-based surface layers (grass, dirt, sand, snow, rock by height, slope and masks).
   Every parameter stays live in Blender.
+- **Scatter layers:** place trees, rocks or any collection over a terrain by surface layer, height, slope and
+  masks, with Poisson spacing, clustering and random scale and rotation.
 - Shared meshes, materials and textures are imported once and reused.
 
 ## Install
@@ -87,3 +89,14 @@ layer paints its material over the earlier ones on faces that match all its rule
 
 Rules are evaluated in Geometry Nodes, so they follow your sculpting live. Add, remove and reorder layers with
 the list buttons. Each layer's material can be any material (keep pixel textures on *Closest*).
+
+### Scatter
+
+With a terrain selected, **Add Scatter Layer** creates a scatter object that places objects from a collection
+over it:
+- **Density** (per m²) and **Min Distance** (Poisson spacing), **Seed**
+- **On surface layers** (e.g. trees on grass only), **Height** range, **Max Slope**, optional attribute **Mask**
+- **Clustering** into groups, **Scale** range, **Random Rotation**, **Align to Ground**, **Sink**
+- **Sync As:** *Merged* (one chunked mesh, fastest in Resonite) or *Instances* (one slot per object)
+
+Each scatter layer is its own object, so you can stack layers (forest, rocks, grass tufts) on one terrain.

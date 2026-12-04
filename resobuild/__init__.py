@@ -170,6 +170,10 @@ if bpy is not None:
             if obj and obj.type == "MESH" and (obj.reso_surface.layers or obj.modifiers.get("ResoBuild Terrain")):
                 from . import surface
                 surface.draw(layout, obj)
+                layout.operator("resobuild.add_scatter", icon="PARTICLES")
+            if obj and obj.type == "MESH" and obj.reso_scatter.terrain is not None:
+                from . import scatter
+                scatter.draw(layout, obj)
 
     _classes = (RESOBUILD_OT_sync, RESOBUILD_OT_pixel_setup, RESOBUILD_OT_add_terrain, RESOBUILD_PT_panel)
     _props = []
@@ -202,8 +206,9 @@ if bpy is not None:
         _prop(T.Material, "reso_uid", StringProperty(name="ResoBuild ID", options={"HIDDEN"}))
         _prop(T.Material, "reso_unlit", BoolProperty(name="Unlit", description="Use Resonite's UnlitMaterial"))
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
-        from . import surface
+        from . import scatter, surface
         surface.register()
+        scatter.register()
         for c in _classes:
             bpy.utils.register_class(c)
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
@@ -217,7 +222,8 @@ if bpy is not None:
             bpy.app.timers.unregister(_auto_tick)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
-        from . import surface
+        from . import scatter, surface
+        scatter.unregister()
         surface.unregister()
         for owner, name in reversed(_props):
             delattr(owner, name)
