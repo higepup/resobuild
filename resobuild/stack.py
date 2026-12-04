@@ -561,6 +561,11 @@ def draw(layout, obj):
     sub = box.column(align=True)
     sub.prop(s, "cell")
     sub.prop(s, "seed")
+    tiles = box.box()
+    tiles.label(text="Tiling", icon="MESH_GRID")
+    tc = tiles.column(align=True)
+    tc.prop(s, "tile_size")
+    tc.prop(s, "apron")
     if not s.layers or s.active >= len(s.layers):
         return
     ly = s.layers[s.active]

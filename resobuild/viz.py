@@ -37,35 +37,119 @@ CHANNELS = [
 KIND = {c[0]: c[3] for c in CHANNELS}
 ATTR = {"FLOW": "rb_flow", "DEPOSIT": "rb_deposit", "WET": "rb_wet", "CURV": "rb_curv"}
 
-_records: dict[str, dict] = {}   # object name -> {"bounds": (x0, y0, sx, sy), "layers": {index: snapshot}}
+PERSIST = 256        # snapshots saved in the .blend are downsampled to at most this many cells per side (float16)
+_PROP = "_rb_viz"     # object custom property with the saved snapshots (leading underscore: hidden in the UI)
+_TOKEN = "_rb_viz_token"  # object custom property naming this object's record and thumbnails (survives renames)
+ARRAYS = ("delta", "mask", "after")
+
+_records: dict[str, dict] = {}   # token -> {"bounds": (x0, y0, sx, sy), "layers": {index: snapshot}}
 _state = {"dirty": True, "key": None, "batch": None, "range": (0.0, 1.0), "kind": "continuous",
-          "handlers": None, "shader": None}
+          "handlers": None, "shader": None, "thumb_timer": False}
 
 
 # ------------------------------------------------------------------------------------------- snapshots
-def _shrink(a):
+def _shrink(a, size=MAX_SNAPSHOT, dtype=np.float32):
     if a is None:
         return None
-    step = max(1, int(math.ceil(max(a.shape) / MAX_SNAPSHOT)))
-    return np.ascontiguousarray(a[::step, ::step], np.float32)
+    step = max(1, int(math.ceil(max(a.shape) / size)))
+    return np.ascontiguousarray(a[::step, ::step], dtype)
+
+
+def _token(obj):
+    t = obj.get(_TOKEN)
+    return t if isinstance(t, str) and t else None
+
+
+def _encode(rec):
+    """The record as an ID-property dict: arrays as zlib-compressed float16 bytes, at most PERSIST per side."""
+    import zlib
+    layers = {}
+    for index, snap in rec["layers"].items():
+        d = {}
+        for k, v in snap.items():
+            if k in ARRAYS:
+                if v is None:
+                    continue
+                a = _shrink(v, PERSIST, np.float16)
+                d[k] = zlib.compress(a.tobytes(), 6)
+                d[k + "_shape"] = list(a.shape)
+            elif isinstance(v, (bool, int, float, str)):
+                d[k] = v
+        layers[str(index)] = d
+    return {"version": 1, "bounds": [float(b) for b in rec["bounds"]], "layers": layers}
+
+
+def _decode(data):
+    import zlib
+    rec = {"bounds": tuple(float(b) for b in data["bounds"]), "layers": {}}
+    for key, d in data["layers"].items():
+        snap = {k: d[k] for k in d.keys() if k not in ARRAYS and not k.endswith("_shape")}
+        for k in ARRAYS:
+            raw = d.get(k)
+            if raw is None:
+                snap[k] = None
+                continue
+            shape = tuple(int(n) for n in d[k + "_shape"])
+            snap[k] = np.frombuffer(zlib.decompress(bytes(raw)), np.float16).reshape(shape).astype(np.float32)
+        snap.setdefault("index", int(key))
+        rec["layers"][int(key)] = snap
+    return rec
 
 
 def store(obj, snapshots, bounds):
-    """Keep this generate's layer snapshots (from stack.evaluate) and refresh the thumbnails."""
+    """Keep this generate's layer snapshots (from stack.evaluate), save them in the object and refresh the
+    thumbnails. Each generate gets a new token, so duplicates of the object keep their own (old) snapshots."""
+    import uuid
     rec = {"bounds": bounds, "layers": {}}
     for snap in snapshots:
-        rec["layers"][snap["index"]] = {k: (_shrink(v) if k in ("delta", "mask", "after") else v)
-                                        for k, v in snap.items()}
-    _records[obj.name] = rec
+        rec["layers"][snap["index"]] = {k: (_shrink(v) if k in ARRAYS else v) for k, v in snap.items()}
+    old = _token(obj)
+    token = uuid.uuid4().hex[:12]
     try:
-        _thumbnails(obj, rec)
+        obj[_PROP] = _encode(rec)
+        obj[_TOKEN] = token
+    except Exception as e:  # e.g. linked (read-only) object: keep the record for this session only
+        print("ResoBuild: could not save layer snapshots:", e)
+        token = old or token
+    _records[token] = rec
+    if old and old != token:
+        _forget(old)
+    try:
+        _thumbnails(token, rec)
     except Exception as e:  # thumbnails are a nicety; never let them break generation
         print("ResoBuild: thumbnails failed:", e)
     mark_dirty()
 
 
+def _forget(token):
+    """Drop a superseded record and its thumbnails, unless another object (a duplicate) still uses it."""
+    if any(o.get(_TOKEN) == token for o in bpy.data.objects):
+        return
+    _records.pop(token, None)
+    for img in [i for i in bpy.data.images if i.name.startswith(f".RB {token} ")]:
+        try:
+            bpy.data.images.remove(img)
+        except Exception:
+            pass
+
+
 def record(obj):
-    return _records.get(obj.name)
+    """This object's snapshots: from memory, or (after reopening the file) decoded from the object."""
+    token = _token(obj)
+    if token is None:
+        return None
+    rec = _records.get(token)
+    if rec is None:
+        data = obj.get(_PROP)
+        if data is None:
+            return None
+        try:
+            rec = _decode(data)
+        except Exception as e:
+            print("ResoBuild: could not read saved layer snapshots:", e)
+            return None
+        _records[token] = rec
+    return rec
 
 
 def sample(rec, arr, x, y):
@@ -142,17 +226,22 @@ def _thumb_pixels(arr, kind):
     return rgba
 
 
+def _thumb_name(token, index, what):
+    return f".RB {token} L{index} {what}"  # leading dot: hidden from image lists
+
+
 def thumb_image(obj, index, what):
-    return bpy.data.images.get(f".RB {obj.name} L{index} {what}")
+    token = _token(obj)
+    return bpy.data.images.get(_thumb_name(token, index, what)) if token else None
 
 
-def _thumbnails(obj, rec):
+def _thumbnails(token, rec):
     for index, snap in rec["layers"].items():
         for what, arr, kind in (("output", snap["delta"], "diverging"), ("result", snap["after"], "continuous"),
                                 ("mask", snap["mask"], "mask")):
             if arr is None:
                 continue
-            name = f".RB {obj.name} L{index} {what}"  # leading dot: hidden from image lists
+            name = _thumb_name(token, index, what)
             img = bpy.data.images.get(name) or bpy.data.images.new(name, THUMB, THUMB, alpha=True)
             px = _thumb_pixels(arr, kind)
             img.pixels.foreach_set(px.ravel())
@@ -166,14 +255,73 @@ def _thumbnails(obj, rec):
                 prev.icon_pixels_float.foreach_set(small.ravel())
 
 
+def restore_thumbnails(objects=None):
+    """Rebuild missing thumbnail images from saved snapshots (thumbnail images aren't saved in the file).
+    Returns how many objects got thumbnails. Needs write access to bpy.data (not inside a draw callback)."""
+    n = 0
+    for obj in (bpy.data.objects if objects is None else objects):
+        token = _token(obj)
+        if token is None or obj.get(_PROP) is None:
+            continue
+        rec = record(obj)
+        if not rec or not rec["layers"]:
+            continue
+        index = next(iter(rec["layers"]))
+        if bpy.data.images.get(_thumb_name(token, index, "result")) is not None:
+            continue
+        try:
+            _thumbnails(token, rec)
+            n += 1
+        except Exception as e:
+            print("ResoBuild: thumbnails failed:", e)
+    return n
+
+
+def _thumb_timer():
+    _state["thumb_timer"] = False
+    if restore_thumbnails():
+        for win in bpy.context.window_manager.windows:
+            for area in win.screen.areas:
+                area.tag_redraw()
+    return None
+
+
+@bpy.app.handlers.persistent
+def _on_load(*_args):
+    _records.clear()
+    mark_dirty()
+    try:
+        restore_thumbnails()
+    except Exception as e:
+        print("ResoBuild: thumbnails failed:", e)
+
+
 def icon_id(obj, index, what):
     img = thumb_image(obj, index, what)
-    if img is None or img.preview is None:
+    if img is None:
+        # saved snapshots but no images yet (e.g. appended object): build them outside the draw callback
+        if obj.get(_PROP) is not None and not _state["thumb_timer"] and not bpy.app.background:
+            _state["thumb_timer"] = True
+            bpy.app.timers.register(_thumb_timer, first_interval=0.0)
+        return 0
+    if img.preview is None:
         return 0
     return img.preview.icon_id
 
 
 # ------------------------------------------------------------------------------------------- channel values
+def _chunk_size(obj):
+    """Chunk size as sync reads it (add-on property, else a plain custom property); 0 = not chunked."""
+    if "reso_chunk" in type(obj).bl_rna.properties:
+        v = obj.reso_chunk
+    else:
+        v = obj.get("reso_chunk", 0.0)
+    try:
+        return max(0.0, float(v or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def channel_values(obj, depsgraph, channel, layer_index=None):
     """Per-corner data for the overlay: world-space triangle corners (n*3, 3), values (n*3,), face normals
     (n*3, 3) and the value kind. Pure numpy; works headless."""
@@ -217,11 +365,14 @@ def channel_values(obj, depsgraph, channel, layer_index=None):
             me.loop_triangles.foreach_get("material_index", mi)
             val = np.repeat(mi[:, None], 3, axis=1).astype(np.float32)
         elif channel == "CHUNKS":
-            size = float(getattr(obj, "reso_chunk", 0.0) or 0.0) or 16.0
-            c = P.mean(axis=1)  # Resonite ground plane is (-x, -y) of Blender object space
-            i = np.floor(-c[:, 0] / size).astype(np.int64)
-            j = np.floor(-c[:, 1] / size).astype(np.int64)
-            val = np.repeat(((i * 7919 + j * 104729) % 9973)[:, None], 3, axis=1).astype(np.float32)
+            size = _chunk_size(obj)
+            if size <= 0:  # sync sends an unchunked object as one mesh: one chunk
+                val = np.zeros((nt, 3), np.float32)
+            else:
+                c = P.mean(axis=1)  # Resonite ground plane is (-x, -y) of Blender object space
+                i = np.floor(-c[:, 0] / size).astype(np.int64)
+                j = np.floor(-c[:, 1] / size).astype(np.int64)
+                val = np.repeat(((i * 7919 + j * 104729) % 9973)[:, None], 3, axis=1).astype(np.float32)
         else:
             raise ValueError(channel)
         mw = np.array(obj.matrix_world, np.float32)
@@ -519,12 +670,16 @@ def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.reso_viz = PointerProperty(type=VizSettings)
+    if _on_load not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_on_load)
     if not bpy.app.background:
         register_draw()
 
 
 def unregister():
     unregister_draw()
+    if _on_load in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load)
     del bpy.types.Scene.reso_viz
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
