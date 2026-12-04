@@ -10,6 +10,7 @@
 - `resobuild/stack.py`: terrain layer stack and presets; writes `rb_*` attributes onto the base grid.
 - `resobuild/surface.py`, `scatter.py`, `water.py`, `assets.py`: surface layers, scatter + Populate, water,
   procedural assets.
+- `resobuild/viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
 - `resobuild/__init__.py`: add-on UI, properties, operators, auto-sync.
 - `tools/`: headless tests and the dev install scripts. Design notes are in `docs/`.
 
@@ -52,6 +53,9 @@ blender -b --factory-startup --python tools/spike.py -- --dry-run               
 - `test_world.py`: preset terrain + water + Populate, synced, with LOD checks and an optional preview render.
 - `test_scale.py`: a 1 km world end to end with timings (about 11 s generation, 14 s first sync, 0.2 s no-op
   resync on a typical desktop).
+- `test_viz.py`: layer snapshots, thumbnails, Preview Up To Layer and every overlay channel's values (headless).
+  `blender --factory-startup --python tools/shot_viz.py -- OUT_DIR` opens a window and screenshots the overlay
+  channels and the sidebar (the drawing itself needs a GPU context).
 - `test_changes.py`: change tracking (no-op, move, geometry edit, setting change, a chunk deleted in-world,
   Rebuild all), ending with a full-conversion sync that must find nothing to change.
 Each prints a final `RESULT PASS` or `RESULT FAIL [...]`. The tests leave their scene in the world.

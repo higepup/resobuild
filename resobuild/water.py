@@ -89,7 +89,7 @@ class RESOBUILD_OT_add_water(bpy.types.Operator):
     def execute(self, context):
         terrain = context.active_object
         obj = add_water(context, terrain, self.level)
-        for o in context.selected_objects:
+        for o in context.view_layer.objects.selected:
             o.select_set(False)
         obj.select_set(True)
         context.view_layer.objects.active = obj
