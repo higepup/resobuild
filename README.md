@@ -19,7 +19,8 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Chunking:** big meshes split into chunks in Resonite, so it can cull them. Edits re-send only the chunks they
   touch.
 - **Terrain generator:** a sculptable terrain with noise height, terraces, flat shading, pixel-consistent UVs on
-  slopes and cliffs, and ground/cliff materials by slope. Every parameter stays live in Blender.
+  slopes and cliffs, and rule-based surface layers (grass, dirt, sand, snow, rock by height, slope and masks).
+  Every parameter stays live in Blender.
 - Shared meshes, materials and textures are imported once and reused.
 
 ## Install
@@ -75,3 +76,14 @@ in the modifier panel:
 Sculpt the terrain mesh freely: the modifier runs after your sculpting, so heights, terraces, UVs and
 materials follow it. Replace the generated placeholder tiles on the *Terrain Ground* / *Terrain Cliff* materials
 with your own pixel art, and keep the image nodes on *Closest*.
+
+### Surface layers
+
+Terrains get a list of **surface layers** in the sidebar: Grass (base), Dirt, Sand, Snow, Rock. Each later
+layer paints its material over the earlier ones on faces that match all its rules:
+- **Height** range and **Slope** range
+- **Mask**: an attribute range, such as flow or wetness from the generator, or any attribute you name
+- **Breakup**: noise so borders don't follow the grid
+
+Rules are evaluated in Geometry Nodes, so they follow your sculpting live. Add, remove and reorder layers with
+the list buttons. Each layer's material can be any material (keep pixel textures on *Closest*).
