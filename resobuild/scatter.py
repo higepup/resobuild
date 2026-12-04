@@ -258,12 +258,20 @@ def rebuild(obj):
 
 def add_scatter(context, terrain, collection, name=None, **settings):
     """New scatter layer object for a terrain (same transform, so instances land on it)."""
+    cull = settings.pop("cull", 0.02)
     name = name or f"Scatter {collection.name if collection else ''}".strip()
     me = bpy.data.meshes.new(name)
     obj = bpy.data.objects.new(name, me)
     for c in terrain.users_collection:
         c.objects.link(obj)
     obj.matrix_world = terrain.matrix_world.copy()
+    # merged scatter syncs in chunks that Resonite hides once they're tiny on screen
+    chunk = max(32.0, float(getattr(terrain, "reso_chunk", 0.0) or 0.0))  # match the terrain's chunks
+    for prop, value in (("reso_chunk", chunk), ("reso_lod_cull", cull)):
+        if prop in type(obj).bl_rna.properties:
+            setattr(obj, prop, value)
+        else:
+            obj[prop] = value
     s = obj.reso_scatter
     _building.add(obj.name)
     try:
@@ -292,7 +300,7 @@ ECOSYSTEM = [
                                                                scale_min=0.5, scale_max=1.6, align=1.0, sink=0.25)),
     ("Grass Tufts", "grass_tuft", ("Grass",), dict(density=0.25, min_distance=0.7, slope_max=math.radians(30),
                                                    cluster=0.5, cluster_scale=8.0, scale_min=0.8, scale_max=1.4,
-                                                   align=1.0)),
+                                                   align=1.0, cull=0.06)),
 ]
 
 

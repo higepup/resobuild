@@ -37,4 +37,9 @@ blender -b --factory-startup --python tools/spike.py -- --dry-run               
   duplicate, hand-made content, rebuild all), checking the world after each.
 - `test_terrain.py`: chunked terrain sync (first sync, no-op, a local edit re-sends only its chunk, chunking
   off and on).
+- `test_surface.py`, `test_scatter.py`, `test_stack.py`, `test_heightfield.py`, `test_assets.py`: no Resonite
+  needed (scatter also syncs when given a URL).
+- `test_world.py`: preset terrain + water + Populate, synced, with LOD checks and an optional preview render.
+- `test_scale.py`: a 1 km world end to end with timings (about 11 s generation, 19 s first sync, 8 s no-op
+  resync on a typical desktop).
 Each prints a final `RESULT PASS` or `RESULT FAIL [...]`. The tests leave their scene in the world.

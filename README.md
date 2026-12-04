@@ -19,6 +19,8 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Colliders:** per object, a mesh or box collider. Objects named `*_col` are collision only.
 - **Chunking:** big meshes split into chunks in Resonite, so it can cull them. Edits re-send only the chunks they
   touch.
+- **LODs and culling:** chunks get coarser distance versions (crack-free) and an `LODGroup`; colliders use the
+  coarse mesh; scatter chunks hide when tiny on screen. Built for worlds of 1 km and more.
 - **Terrain generator:** layered noises, hydraulic and thermal erosion, terraces, roads and rivers along curves,
   presets (plateaus, hills, mountains, island, canyon), tiled generation with no size limit; flat shading, pixel-consistent UVs on
   slopes and cliffs, and rule-based surface layers (grass, dirt, sand, snow, rock by height, slope and masks).
@@ -64,6 +66,8 @@ Restart Blender (or toggle the add-on) after pulling changes.
 Per object (sidebar, with the object selected):
 - **Collider:** None / Mesh / Box. For complex meshes, add a simplified `*_col` object instead.
 - **Chunk Size:** split the mesh into chunks of this size (0 means one mesh).
+- **LOD Levels** (0-2) and **Cull Below**: coarser copies of each chunk for distance, and hiding chunks smaller
+  than a fraction of the screen. Terrains default to 2 levels; scatter layers cull small chunks.
 - **Pixel-sharp textures:** sets the object's image textures to *Closest*.
 - Per material: **Unlit**, **Cutout** and **Transparent**.
 
