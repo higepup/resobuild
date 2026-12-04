@@ -7,15 +7,22 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
       Textures/<image>             tag rb:tex:<content hash>:<P|B>   StaticTexture2D
       Materials/<material>         tag rb:mat:<material uid>:<hash>  PBS_Metallic / UnlitMaterial
       Meshes/<object>              tag rb:mesh:<mesh hash>           StaticMesh
-    <object>                       tag rb:obj:<object uid>:<hash>    MeshRenderer, colliders
+    <object>                       tag rb:obj:<object uid>:<hash>    MeshRenderer (SkinnedMeshRenderer with
+                                                                     blendshapes), colliders
       <child object> ...
 
 - Each sync compares Blender with those tags: a moved/renamed/hidden object is a slot update; an object's
   components are rebuilt only when its mesh, materials or collider settings change (the hash in its tag).
 - Meshes and textures are content-addressed: imported once, shared, removed when nothing uses them.
 - A material keeps its component; colour/texture changes update it in place.
+- Shape keys become blendshapes (unless the object is chunked or collision only: then they are baked). Their
+  values are the renderer's BlendShapeWeights, compared with the world on every sync, so a value change is a
+  component update, never a mesh import.
+- A slot is active when the object is visible in the viewport (eye, monitor, collections) and enabled for render.
+  Collision-only objects only follow render visibility, so hiding them to work doesn't remove their colliders.
 - Slots without an rb: tag (things added by hand in Resonite) are never touched. On object slots, ResoBuild
-  owns MeshRenderer, MeshCollider and BoxCollider; other components added by hand stay.
+  owns MeshRenderer, SkinnedMeshRenderer, MeshCollider, BoxCollider and LODGroup; other components added by hand
+  stay.
 
 Per-object settings: reso_collider "none" | "mesh" | "box"; objects named "*_col" are collision only.
 Per-material: reso_unlit, reso_cutout. Texture filtering follows the Image Texture node (Closest -> Point).
@@ -33,7 +40,7 @@ import bpy
 from . import convert
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f3, ref, uri
 
-MANAGED = ("MeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
+MANAGED = ("MeshRenderer", "SkinnedMeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
 LOD_SCREEN = (0.3, 0.1)  # screen-height fractions where LOD0 -> LOD1 and LOD1 -> LOD2 switch
 EPS = 1e-5
 
@@ -114,6 +121,8 @@ _CACHE: dict[tuple, dict] = {}          # (url, collection) -> {"root": slot id,
 def note_updates(depsgraph):
     """Depsgraph handler body: mark objects whose geometry, data or properties changed. Pure transform changes
     don't count: transforms are compared on every sync anyway."""
+    if convert.measuring_shapes:  # sync itself is moving shape keys to measure them
+        return
     for u in depsgraph.updates:
         idb = u.id
         if isinstance(idb, bpy.types.Object):
@@ -145,6 +154,29 @@ def set_tracking(on: bool):
     _tracking = on
     _edited.clear()
     _CACHE.clear()
+
+
+def is_active(obj, collision_only=None) -> bool:
+    """Whether an object's slot is active in Resonite: enabled for render and, unless it is collision only,
+    visible in the viewport (its eye and monitor toggles and its collections'). An object that isn't in the view
+    layer at all (an excluded collection picked explicitly) only follows render visibility."""
+    if obj.hide_render:
+        return False
+    if collision_only is None:
+        collision_only = obj.name.lower().endswith("_col")
+    if collision_only:
+        return True
+    vl = bpy.context.view_layer
+    if vl is None or obj.name not in vl.objects:
+        return True
+    return obj.visible_get(view_layer=vl)
+
+
+def visibility_signature(scene) -> int:
+    """Changes whenever an object's viewport visibility does (auto-sync uses it: hiding with the eye icon sends
+    no object or collection update)."""
+    vl = bpy.context.view_layer
+    return hash(frozenset(o.name for o in scene.objects if not o.visible_get(view_layer=vl)))
 
 
 # ---------------------------------------------------------------------------------------- what a sync sends
@@ -195,13 +227,23 @@ def _ref_list(targets: list[str]) -> dict:
     return {"$type": "list", "elements": [ref(t) for t in targets]}
 
 
+def _float_list(values, ids=()) -> dict:
+    """A list of floats; elements with a known ID are updated in place, the rest are appended."""
+    ids = list(ids)
+    return {"$type": "list", "elements": [
+        {"$type": "float", "value": float(v), **({"id": ids[i]} if i < len(ids) and ids[i] else {})}
+        for i, v in enumerate(values)]}
+
+
 class _Job:
     """Components to (re)build on one slot once the objects pass has decided what changes."""
     __slots__ = ("sid", "fetch", "data", "mats", "kind", "collision_only", "box", "existing", "lods", "cull",
-                 "old_lod_slots")
+                 "old_lod_slots", "weights")
 
-    def __init__(self, sid, fetch, data, mats, kind, collision_only, box, lods=(), cull=0.0, old_lod_slots=()):
+    def __init__(self, sid, fetch, data, mats, kind, collision_only, box, lods=(), cull=0.0, old_lod_slots=(),
+                 weights=None):
         self.sid, self.fetch, self.data, self.mats = sid, fetch, data, mats
+        self.weights = weights  # blendshape weights: the renderer is a SkinnedMeshRenderer
         self.kind, self.collision_only, self.box = kind, collision_only, box
         self.lods, self.cull = list(lods), cull  # coarser (MeshData, mats) levels; cull below this screen size
         self.old_lod_slots = list(old_lod_slots)
@@ -225,11 +267,12 @@ class Syncer:
         self.pending_textures: list[tuple[str, dict]] = []
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
                                      "chunks sent", "instances sent", "meshes imported", "textures imported",
-                                     "materials changed", "reused")}
+                                     "materials changed", "reused", "weights updated")}
         self.cache: dict | None = None   # uid -> entry from the last sync of this collection (None: no reuse)
         self.new_cache: dict = {}
         self.dirty: set = set()
         self._cur_meshes = None
+        self.weight_checks: list[tuple[str, list[float]]] = []  # (slot id, weights) of existing skinned slots
 
     # ------------------------------------------------------------------ helpers
     def known_members(self, type_name: str) -> set[str]:
@@ -451,7 +494,7 @@ class Syncer:
             sm = self.mesh(job.data, "")
             collider_mesh = sm
             if not job.collision_only:
-                mr = self._renderer(job.sid, sm, job.mats, mat_uids)
+                mr = self._renderer(job.sid, sm, job.mats, mat_uids, job.weights)
                 levels = [[mr]]
                 for n, (ldata, lmats) in enumerate(job.lods, start=1):
                     lsm = self.mesh(ldata, "")
@@ -475,13 +518,18 @@ class Syncer:
             self.add(job.sid, "BoxCollider", {"Size": f3(*box[0]), "Offset": f3(*box[1]),
                                               "Type": enum("Static", "ColliderType"), "CharacterCollider": b(True)})
 
-    def _renderer(self, sid, sm, mats, mat_uids):
+    def _renderer(self, sid, sm, mats, mat_uids, weights=None):
+        """MeshRenderer, or SkinnedMeshRenderer with its BlendShapeWeights when the mesh has blendshapes."""
         targets = [self.material(m, mat_uids.get(m, "default")) for m in mats]
+        type_name, members = "MeshRenderer", {"Mesh": ref(sm)}
+        if weights is not None:
+            type_name = "SkinnedMeshRenderer"
+            members["BlendShapeWeights"] = _float_list(weights)
         if REF_LIST_TWO_PASS:
-            mr = self.add(sid, "MeshRenderer", {"Mesh": ref(sm)})
+            mr = self.add(sid, type_name, members)
             self.set_ref_list(mr, "Materials", targets)
             return mr
-        return self.add(sid, "MeshRenderer", {"Mesh": ref(sm), "Materials": _ref_list(targets)})
+        return self.add(sid, type_name, {**members, "Materials": _ref_list(targets)})
 
     def _mats(self, obj, data):
         """Material per submesh: the object's slot when it has one, else the evaluated mesh's own (merged scatter
@@ -508,7 +556,11 @@ class Syncer:
         """Queue the slot changes for one object; component rebuilds go to self.jobs for later."""
         local = parent_world.inverted() @ obj.matrix_world if parent_world is not None else obj.matrix_world
         pos, rot, sca = convert.transform(local)
-        active = not obj.hide_render
+        collision_only = obj.name.lower().endswith("_col")
+        active = is_active(obj, collision_only)
+        chunk = float(convert.setting(obj, "reso_chunk", 0.0) or 0.0)
+        # shape keys become blendshapes on a single renderer; chunks and colliders get them baked in
+        weights = convert.shape_weights(obj) if not collision_only and chunk <= 0 else None
 
         # unchanged since the last sync, and the world still holds what we sent: reuse it, convert nothing
         settings = self._settings_key(obj)
@@ -530,6 +582,8 @@ class Syncer:
             # its renderers still point at these materials; the implicit "default" one isn't in the scene's
             # material list, so without this garbage collection would delete it from under them
             self.used.update(f"rb:mat:{u}" for u in entry["mat_uids"])
+            if entry.get("skinned") and weights is not None:
+                self.weight_checks.append((sid, weights))
             self.new_cache[uid] = entry
             self.stats["reused"] += 1
             return sid
@@ -538,12 +592,12 @@ class Syncer:
 
         arrays = None
         if obj.type in ("MESH", "CURVE", "SURFACE", "META", "FONT"):
-            arrays = convert.mesh_arrays(obj, depsgraph)
-        collision_only = obj.name.lower().endswith("_col")
+            arrays = convert.mesh_arrays(obj, depsgraph, blendshapes=weights is not None)
         kind = "mesh" if collision_only else str(convert.setting(obj, "reso_collider", "none")).lower()
-        chunk = float(convert.setting(obj, "reso_chunk", 0.0) or 0.0)
         chunked = arrays is not None and chunk > 0
         data = convert.pack(arrays) if arrays is not None and not chunked else None
+        if arrays is None or not arrays.shapes:
+            weights = None  # no blendshapes after all (e.g. a modifier changes the topology): baked
         mats = self._mats(obj, data)
         mesh_tag = f"rb:mesh:{data.digest[:16]}" if data else None
         box = self._box(obj) if kind == "box" else None
@@ -573,9 +627,11 @@ class Syncer:
         if data:
             self.mesh(data, obj.name)  # mark the content-addressed mesh used even when nothing changed
         if rebuild:
-            self.jobs.append(_Job(sid, slot is not None, data, mats, kind, collision_only, box))
+            self.jobs.append(_Job(sid, slot is not None, data, mats, kind, collision_only, box, weights=weights))
             if slot is not None:
                 self.stats["rebuilt"] += 1
+        elif weights is not None:
+            self.weight_checks.append((sid, weights))
 
         # chunks: child slots tagged rb:chunk:<key>:<hash>, each with its own mesh, renderer and collider
         old_chunks = {_tag(c).split(":")[2]: c for c in (slot or {}).get("children") or []
@@ -657,7 +713,8 @@ class Syncer:
                 self.q.remove_slot(old["id"])
         self.used.update(f"rb:mat:{u}" for u in self._cur_mats)  # also those only an unchanged renderer uses
         self.new_cache[uid] = {"settings": settings, "tag": tag, "chunks": cur_chunks, "insts": cur_insts,
-                               "meshes": sorted(self._cur_meshes), "mat_uids": sorted(self._cur_mats)}
+                               "meshes": sorted(self._cur_meshes), "mat_uids": sorted(self._cur_mats),
+                               "skinned": weights is not None}
         self._cur_meshes = None
         return sid
 
@@ -724,6 +781,29 @@ class Syncer:
             self._attach(j, mat_uids)
         self.jobs = []
 
+    def check_weights(self):
+        """Blendshape weights of skinned slots that weren't rebuilt: read them from the world (one batch) and set
+        the ones that differ. Resonite fills the list in once the mesh asset has loaded, so this also repairs
+        weights that didn't stick when the renderer was created."""
+        if not self.weight_checks:
+            return
+        q = self.link.queue()
+        idx = [q.get_slot(sid, depth=0, components=True) for sid, _ in self.weight_checks]
+        res = q.flush()
+        for (sid, weights), k in zip(self.weight_checks, idx):
+            comp = self.component(res[k].get("data") or {}, "SkinnedMeshRenderer")
+            if comp is None:
+                continue
+            els = ((comp.get("members") or {}).get("BlendShapeWeights") or {}).get("elements") or []
+            have = [e.get("value") for e in els]
+            if len(have) == len(weights) and all(h is not None and abs(h - w) <= EPS
+                                                 for h, w in zip(have, weights)):
+                continue
+            self.q.update_component(comp["id"], {"BlendShapeWeights": _float_list(
+                weights, [e.get("id") for e in els])})
+            self.stats["weights updated"] += 1
+        self.weight_checks = []
+
     @staticmethod
     def _box(obj):
         import numpy as np
@@ -785,6 +865,8 @@ class Syncer:
         self.build_components(mat_uids)
         self.flush()
         self.fill_ref_lists()
+        self.check_weights()
+        self.flush()
 
         # garbage collection: deleted objects (their slots go, with anything parented under them)
         live = set(obj_uids.values())

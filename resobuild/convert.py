@@ -12,6 +12,7 @@ import os
 import struct
 import tempfile
 import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import bpy
@@ -67,11 +68,105 @@ class MeshArrays:
     tri_mat: np.ndarray   # (n,) int32
     materials: list = field(default_factory=list)  # evaluated mesh materials by slot index (realized instances
     #                                                bring their own, e.g. merged scatter)
+    shapes: list = field(default_factory=list)     # blendshapes: (name, (n,3) position deltas), one frame each
 
 
-def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
+# ------------------------------------------------------------------------------------------- shape keys
+# While shape keys are being measured, ResoBuild itself changes their values; change tracking and auto-sync
+# ignore the depsgraph updates that causes.
+measuring_shapes = False
+
+
+def shape_keys(obj):
+    """The object's shape keys that become Resonite blendshapes (all but the reference key), or [] when it has
+    none. Absolute (non-relative) shape keys can't be expressed as blendshapes and are baked instead."""
+    if obj.type != "MESH" or obj.data.shape_keys is None:
+        return []
+    key = obj.data.shape_keys
+    if not key.use_relative or len(key.key_blocks) < 2:
+        return []
+    return [kb for kb in key.key_blocks if kb != key.reference_key]
+
+
+def shape_weights(obj) -> list[float] | None:
+    """Current blendshape weights (a muted key weighs 0), or None when the object has no blendshapes."""
+    keys = shape_keys(obj)
+    if not keys:
+        return None
+    return [0.0 if kb.mute else float(kb.value) for kb in keys]
+
+
+def _corner_positions(obj, depsgraph):
+    """Per-corner positions and corner -> vertex indices of the evaluated mesh (a topology fingerprint)."""
+    eval_obj = obj.evaluated_get(depsgraph)
+    me = eval_obj.to_mesh()
+    try:
+        nv, nl = len(me.vertices), len(me.loops)
+        co = np.empty(nv * 3, np.float32)
+        me.vertices.foreach_get("co", co)
+        loop_vert = np.empty(nl, np.int32)
+        me.loops.foreach_get("vertex_index", loop_vert)
+        return co.reshape(-1, 3)[loop_vert], loop_vert
+    finally:
+        eval_obj.to_mesh_clear()
+
+
+@contextmanager
+def _keys_at_zero(obj, keys):
+    """Every shape key at 0 (unmuted, so each can be measured), restored afterwards. ResoBuild's own depsgraph
+    updates meanwhile are ignored by change tracking and auto-sync."""
+    global measuring_shapes
+    saved = [(kb, kb.value, kb.mute) for kb in keys]
+    show_only = obj.show_only_shape_key
+    measuring_shapes = True
+    try:
+        obj.show_only_shape_key = False
+        for kb in keys:
+            kb.value, kb.mute = 0.0, False
+        yield
+    finally:
+        for kb, value, mute in saved:
+            kb.value, kb.mute = value, mute
+        obj.show_only_shape_key = show_only
+        bpy.context.evaluated_depsgraph_get()  # consume the restore while updates are still ignored
+        measuring_shapes = False
+
+
+def _shape_deltas(obj, keys):
+    """Per-corner position deltas of each key at value 1 (the others at 0), measured on the evaluated mesh, so
+    through the modifiers. None when a modifier changes the topology with a shape: then they can't be
+    blendshapes. Call with every key at 0; leaves them at 0."""
+    base, topo = _corner_positions(obj, bpy.context.evaluated_depsgraph_get())
+    deltas = []
+    for kb in keys:
+        kb.value = 1.0
+        pos, t = _corner_positions(obj, bpy.context.evaluated_depsgraph_get())
+        kb.value = 0.0
+        if len(t) != len(topo) or not np.array_equal(t, topo):
+            return None
+        deltas.append(pos - base)
+    return deltas
+
+
+def mesh_arrays(obj, depsgraph, blendshapes: bool = False) -> MeshArrays | None:
     """Evaluated mesh (modifiers applied) in object space. Vertices are split wherever the corner normal,
-    UV or colour differs, so flat shading and UV seams come out as in Blender."""
+    UV or colour differs, so flat shading and UV seams come out as in Blender.
+
+    With ``blendshapes``, an object with shape keys comes out as its mesh with every key at 0 (positions,
+    normals and all) plus one blendshape per key: its offset at value 1. Resonite then applies the weights.
+    Otherwise, or when a modifier changes the topology with a shape, shape keys are baked in at their current
+    values."""
+    keys = shape_keys(obj) if blendshapes else []
+    if keys:
+        with _keys_at_zero(obj, keys):
+            deltas = _shape_deltas(obj, keys)
+            if deltas is not None:
+                return _mesh_arrays(obj, bpy.context.evaluated_depsgraph_get(), [kb.name for kb in keys], deltas)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+    return _mesh_arrays(obj, depsgraph, [], [])
+
+
+def _mesh_arrays(obj, depsgraph, names, deltas):
     eval_obj = obj.evaluated_get(depsgraph)
     me = eval_obj.to_mesh()
     try:
@@ -107,7 +202,14 @@ def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
             c = c.reshape(-1, 4)
             cols.append(c if ca.domain == "CORNER" else c[loop_vert])
 
+        shapes = names if deltas and len(deltas[0]) == nl else []
+        if shapes:
+            cols.extend(deltas)  # in the vertex key: corners equal in the basis but apart in a shape stay apart
         corners = np.concatenate(cols, axis=1)
+        if shapes:
+            # measuring re-evaluates the modifiers, which isn't bit-exact (e.g. Bevel's UVs vary in the last
+            # bit): snap to a 2^-20 grid so the same mesh always gets the same digest and isn't re-imported
+            corners = (np.round(corners.astype(np.float64) * 1048576.0) / 1048576.0).astype(np.float32)
         tri_loops = np.empty(ntri * 3, np.int32)
         me.loop_triangles.foreach_get("loops", tri_loops)
         tri_mat = np.empty(ntri, np.int32)
@@ -127,14 +229,17 @@ def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
     uvs = None
     if has_uv:
         uvs, k = uniq[:, 6:8], 8
+    col = uniq[:, k:k + 4] if has_col else None
+    k += 4 if has_col else 0
+    deltas = [(name, to_reso_points(uniq[:, k + 3 * i:k + 3 * i + 3])) for i, name in enumerate(shapes)]
     return MeshArrays(pos=to_reso_points(uniq[:, 0:3]), nor=to_reso_points(uniq[:, 3:6]), uv=uvs,
-                      col=uniq[:, k:k + 4] if has_col else None, tris=tris, tri_mat=tri_mat,
-                      materials=materials)
+                      col=col, tris=tris, tri_mat=tri_mat, materials=materials, shapes=deltas)
 
 
 def pack(a: MeshArrays) -> MeshData:
     """importMeshRawData header + payload. Payload order (ImportMeshRawData.ComputeBufferOffsets): positions,
-    normals, [tangents], [colours as 4 floats], UV channels, [bone weights], submesh indices, [blendshapes]."""
+    normals, [tangents], [colours as 4 floats], UV channels, [bone weights], submesh indices, [blendshape frame
+    position deltas]."""
     parts = [a.pos.astype("<f4").tobytes(), a.nor.astype("<f4").tobytes()]
     if a.col is not None:
         parts.append(a.col.astype("<f4").tobytes())
@@ -146,11 +251,16 @@ def pack(a: MeshArrays) -> MeshData:
         parts.append(t.astype("<i4").tobytes())
         submeshes.append({"$type": "triangles", "triangleCount": int(len(t))})
         mat_idx.append(int(m))
+    for _, d in a.shapes:
+        parts.append(d.astype("<f4").tobytes())
     payload = b"".join(parts)
     header = {"vertexCount": int(len(a.pos)), "hasNormals": True, "hasTangents": False,
               "hasColors": a.col is not None, "boneWeightCount": 0,
               "uvChannelDimensions": [2] if a.uv is not None else [],
-              "submeshes": submeshes, "blendshapes": [], "bones": []}
+              "submeshes": submeshes,
+              "blendshapes": [{"name": name, "hasNormalDeltas": False, "hasTangentDeltas": False,
+                               "frames": [{"position": 1.0}]} for name, _ in a.shapes],
+              "bones": []}  # key order is part of the digest: keep it
     digest = hashlib.sha256(repr(header).encode() + payload).hexdigest()
     return MeshData(header, payload, mat_idx, digest, len(a.pos), int(len(a.tris)), a.materials)
 

@@ -68,8 +68,9 @@ overlap aprons and feathered blending.
 generation (writes `rb_*` attributes onto the base grid), change detection by parameter hash, and its UI.
 
 **`surface`**: surface layers (`obj.reso_surface`): an ordered list of materials with height, slope and
-attribute-mask rules plus noise breakup, compiled into a per-object `ResoBuild Surface: <object>` node group.
-Default layers Grass, Dirt, Sand, Snow, Rock with seeded placeholder tiles.
+attribute-mask rules plus noise breakup, and per-layer paint and erase brush collections (under `RB Brushes`,
+disabled for render), compiled into a per-object `ResoBuild Surface: <object>` node group. Default layers
+Grass, Dirt, Sand, Snow, Rock with seeded placeholder tiles.
 
 **`scatter`**: scatter layers (`obj.reso_scatter`): a separate object whose `ResoBuild Scatter: <object>` node
 group reads a terrain through Object Info and instances a collection on Poisson-disc points, filtered by surface
@@ -119,7 +120,7 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 | `rb:tex:<file hash>:<P\|B>` | one per texture (P = Point, B = Bilinear) | `StaticTexture2D` |
 | `rb:mat:<material uid>:<hash>` | one per Blender material | `PBS_Metallic` or `UnlitMaterial` |
 | `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
-| `rb:obj:<object uid>:<config hash>` | one per Blender object, nested by parenting | `MeshRenderer`, `MeshCollider` or `BoxCollider` |
+| `rb:obj:<object uid>:<config hash>` | one per Blender object, nested by parenting | `MeshRenderer` (`SkinnedMeshRenderer` with blendshapes), `MeshCollider` or `BoxCollider` |
 | `rb:chunk:<i_j>:<hash>` | child of a chunked object, one per chunk | `MeshRenderer`, `MeshCollider`, `LODGroup` |
 | `rb:lod:<n>` | child of a chunk, LOD level 1 or 2 | `MeshRenderer` |
 | `rb:inst:<n>:<hash>` | child of a scatter object in Instances mode | `MeshRenderer`, collider |
@@ -129,7 +130,30 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
   and the others get new ones.
 - **The hash in a tag** says what the slot was built from. For objects it covers the mesh hash, the materials,
   collision-only, collider kind, box size and chunk size. A changed hash means rebuild the components; anything
-  else (move, rename, hide, reparent) is a slot update.
+  else (move, rename, hide, reparent, blendshape weights) is a slot or component update.
+- **Visibility.** A slot is active when its object is enabled for render and visible in the viewport (its eye and
+  monitor toggles and those of its collections, `Object.visible_get`). Collision-only objects follow render
+  visibility only, so hiding a `_col` object to work doesn't take its collider away. An object that isn't in the
+  view layer at all (an excluded collection picked explicitly as the Collection) follows render visibility only.
+  Hiding with the eye icon sends only a scene update, so auto-sync compares a visibility signature to notice it.
+
+### Blendshapes
+
+- An object with relative shape keys that is neither chunked nor collision only is sent as its mesh with every
+  key at 0 plus one blendshape per key (one frame at weight 1, position deltas only). The renderer is a
+  `SkinnedMeshRenderer` (no bones) whose `BlendShapeWeights` are the key values; a muted key weighs 0.
+- The deltas are measured on the evaluated mesh, through the modifiers: sync sets every key to 0, then each key to
+  1 in turn, evaluates, and restores the values. Change tracking and auto-sync ignore the depsgraph updates this
+  causes (`convert.measuring_shapes`). A key whose evaluation changes the topology makes the object fall back to
+  baking. Corner positions in every shape are part of the vertex key, so corners that only part in a shape are
+  split. Re-evaluated modifiers aren't bit-exact (Bevel's UVs differ in the last bit), so the vertex data of
+  blendshape meshes is snapped to a 2^-20 grid before hashing.
+- Weights are compared with the world on every sync, reused objects included (one batched read of the skinned
+  slots), and set by element ID where they differ. So a value change is a component update, never a mesh import,
+  and weights Resonite didn't keep while the mesh asset was loading are repaired by the next sync. Values changed
+  by drivers or animation are picked up the same way.
+- Chunked objects (and collision-only ones) get their shape keys baked in at the current values: chunks and
+  LODs are split and decimated from the evaluated mesh. Absolute (non-relative) shape keys are baked too.
 - On each sync the whole subtree under `rb:root` is read once and indexed by tag.
 
 ### Content addressing and garbage collection
@@ -210,9 +234,9 @@ Converting a large mesh is the expensive part of a sync, so unchanged objects ar
 - Anything outside the `ResoBuild: <collection>` root. The one exception: a slot at the world root with exactly
   that name but no `rb:root` tag is removed and replaced.
 - Slots without an `rb:` tag, wherever they are (lights, grabbable props, ProtoFlux you add by hand).
-- Components other than `MeshRenderer`, `MeshCollider`, `BoxCollider`, `StaticMesh` and `LODGroup` on ResoBuild
-  slots. Rebuilds and Rebuild all remove and recreate only those five, so a `Grabbable` added to an object slot
-  stays.
+- Components other than `MeshRenderer`, `SkinnedMeshRenderer`, `MeshCollider`, `BoxCollider`, `StaticMesh` and
+  `LODGroup` on ResoBuild slots. Rebuilds and Rebuild all remove and recreate only those six, so a `Grabbable`
+  added to an object slot stays.
 
 Things that **do** go: deleting an object in Blender deletes its slot with everything under it, hand-made
 children included. A chunk that no longer exists is removed with its children, and a rebuilt chunk replaces its
@@ -265,8 +289,15 @@ UVs are stored as the `UVMap` corner attribute.
 with the enabled layers' materials and sets each face's material index. Layer 1 is the base; each later layer
 paints over earlier ones where all its enabled rules hold: face-centre height, face slope, and an attribute
 (evaluated per face, missing attributes read 0). Breakup noise jitters height by up to ±2 m, slope by ±10° and
-the mask by ±0.2 at breakup 1. A non-base layer with no rules never paints. Changing any layer setting rebuilds
-the node group.
+the mask by ±0.2 at breakup 1. A non-base layer with no rules paints only through its brushes. Changing any
+layer setting rebuilds the node group.
+
+Brushes: each brush collection is read with Collection Info (relative space) and realized, then each face
+centre raycasts straight down from above the terrain onto it; a hit marks the face. A layer applies where
+`rules AND NOT erase`. Paint uses a second switch chain after all the rule layers, in layer order, so paint wins
+over every rule and the later layer wins where paint overlaps. Brushes are separate objects, so they live
+outside the generated mesh and survive regeneration; sync never sends them because `RB Brushes` is disabled for
+render.
 
 **6. Scatter.** A scatter object has the terrain's transform and reads the terrain's evaluated mesh. Poisson
 points (density per m², minimum distance) on faces selected by surface layer index (first 16 layers), height,
