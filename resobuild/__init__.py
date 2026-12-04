@@ -183,6 +183,9 @@ if bpy is not None:
                 row = layout.row(align=True)
                 row.operator("resobuild.add_scatter", icon="PARTICLES")
                 row.operator("resobuild.add_water", icon="MOD_OCEAN")
+                row = layout.row(align=True)
+                row.operator("resobuild.populate", icon="OUTLINER_OB_POINTCLOUD")
+                row.operator("resobuild.add_assets", icon="MESH_CONE")
             if obj and obj.type == "MESH" and obj.reso_scatter.terrain is not None:
                 from . import scatter
                 scatter.draw(layout, obj)
@@ -220,7 +223,9 @@ if bpy is not None:
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
-        from . import scatter, stack, surface, water
+        from . import assets, scatter, stack, surface, water
+        for c in assets.classes:
+            bpy.utils.register_class(c)
         stack.register()
         surface.register()
         scatter.register()
@@ -238,11 +243,13 @@ if bpy is not None:
             bpy.app.timers.unregister(_auto_tick)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
-        from . import scatter, stack, surface, water
+        from . import assets, scatter, stack, surface, water
         water.unregister()
         scatter.unregister()
         surface.unregister()
         stack.unregister()
+        for c in reversed(assets.classes):
+            bpy.utils.unregister_class(c)
         for owner, name in reversed(_props):
             delattr(owner, name)
         _props.clear()

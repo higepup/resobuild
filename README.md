@@ -26,6 +26,8 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Water:** a chunked pixel-water plane at any level; the beach follows the water line.
 - **Scatter layers:** place trees, rocks or any collection over a terrain by surface layer, height, slope and
   masks, with Poisson spacing, clustering and random scale and rotation.
+- **Procedural assets and Populate:** seeded low-poly pixel-art pines, trees, bushes, rocks, grass tufts and
+  stumps; one click scatters a starter ecosystem over a terrain.
 - Shared meshes, materials and textures are imported once and reused.
 
 ## Install
@@ -115,6 +117,11 @@ over it:
 - **Sync As:** *Merged* (one chunked mesh, fastest in Resonite) or *Instances* (one slot per object)
 
 Each scatter layer is its own object, so you can stack layers (forest, rocks, grass tufts) on one terrain.
+
+**Populate** (with a terrain selected) does it all at once: it generates low-poly pines, round trees, bushes,
+rocks and grass tufts and adds a scatter layer for each, on sensible surface layers and slopes and above the
+water line. **Add Procedural Assets** generates just the assets (seeded variants in `RB Assets/<Kind>`
+collections), to use in your own scatter layers.
 
 ### Water
 
