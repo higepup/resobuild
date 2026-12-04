@@ -53,6 +53,7 @@ class MeshData:
     digest: str
     vertex_count: int = 0
     triangle_count: int = 0
+    materials: list = field(default_factory=list)  # the evaluated mesh's materials (by slot index)
 
 
 @dataclass
@@ -64,6 +65,8 @@ class MeshArrays:
     col: np.ndarray | None
     tris: np.ndarray      # (n,3) int32
     tri_mat: np.ndarray   # (n,) int32
+    materials: list = field(default_factory=list)  # evaluated mesh materials by slot index (realized instances
+    #                                                bring their own, e.g. merged scatter)
 
 
 def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
@@ -109,6 +112,7 @@ def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
         me.loop_triangles.foreach_get("loops", tri_loops)
         tri_mat = np.empty(ntri, np.int32)
         me.loop_triangles.foreach_get("material_index", tri_mat)
+        materials = list(me.materials)
     finally:
         eval_obj.to_mesh_clear()
 
@@ -123,7 +127,8 @@ def mesh_arrays(obj, depsgraph) -> MeshArrays | None:
     if has_uv:
         uvs, k = uniq[:, 6:8], 8
     return MeshArrays(pos=to_reso_points(uniq[:, 0:3]), nor=to_reso_points(uniq[:, 3:6]), uv=uvs,
-                      col=uniq[:, k:k + 4] if has_col else None, tris=tris, tri_mat=tri_mat)
+                      col=uniq[:, k:k + 4] if has_col else None, tris=tris, tri_mat=tri_mat,
+                      materials=materials)
 
 
 def pack(a: MeshArrays) -> MeshData:
@@ -146,7 +151,7 @@ def pack(a: MeshArrays) -> MeshData:
               "uvChannelDimensions": [2] if a.uv is not None else [],
               "submeshes": submeshes, "blendshapes": [], "bones": []}
     digest = hashlib.sha256(repr(header).encode() + payload).hexdigest()
-    return MeshData(header, payload, mat_idx, digest, len(a.pos), int(len(a.tris)))
+    return MeshData(header, payload, mat_idx, digest, len(a.pos), int(len(a.tris)), a.materials)
 
 
 def split(a: MeshArrays, size: float) -> dict[str, MeshArrays]:
@@ -162,7 +167,7 @@ def split(a: MeshArrays, size: float) -> dict[str, MeshArrays]:
         out[f"{i}_{j}"] = MeshArrays(
             pos=a.pos[verts], nor=a.nor[verts], uv=None if a.uv is None else a.uv[verts],
             col=None if a.col is None else a.col[verts], tris=remap.reshape(-1, 3).astype(np.int32),
-            tri_mat=a.tri_mat[sel])
+            tri_mat=a.tri_mat[sel], materials=a.materials)
     return out
 
 
@@ -180,6 +185,7 @@ class MaterialInfo:
     point_filter: bool = True
     unlit: bool = False
     alpha_clip: bool = False
+    alpha_blend: bool = False             # transparent (BlendMode Alpha); color[3] is the opacity
     key: str = ""
 
 
@@ -228,8 +234,12 @@ def material_info(mat) -> MaterialInfo:
                     info.point_filter = tex.interpolation == "Closest"
                     if color_socket.is_linked:
                         rgba = (1.0, 1.0, 1.0, 1.0)
+            alpha_in = surf.inputs.get("Alpha") if surf.type == "BSDF_PRINCIPLED" else None
+            if alpha_in is not None and not alpha_in.is_linked:
+                rgba = rgba[:3] + (float(alpha_in.default_value),)
     info.unlit = info.unlit or bool(setting(mat, "reso_unlit", False))
     info.alpha_clip = bool(setting(mat, "reso_cutout", False))
+    info.alpha_blend = bool(setting(mat, "reso_alpha", False))
     info.color = tuple(_linear_to_srgb(c) for c in rgba[:3]) + (rgba[3],)
     info.key = mat.name
     return info

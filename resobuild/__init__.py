@@ -167,6 +167,7 @@ if bpy is not None:
                     row = box.row()
                     row.prop(mat, "reso_unlit")
                     row.prop(mat, "reso_cutout")
+                    row.prop(mat, "reso_alpha")
             if obj and obj.type == "MESH" and (obj.reso_surface.layers or obj.modifiers.get("ResoBuild Terrain")):
                 from . import surface
                 surface.draw(layout, obj)
@@ -208,6 +209,8 @@ if bpy is not None:
         _prop(T.Material, "reso_uid", StringProperty(name="ResoBuild ID", options={"HIDDEN"}))
         _prop(T.Material, "reso_unlit", BoolProperty(name="Unlit", description="Use Resonite's UnlitMaterial"))
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
+        _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
+              description="Alpha blending; opacity is the Principled BSDF Alpha value"))
         from . import scatter, surface, water
         surface.register()
         scatter.register()

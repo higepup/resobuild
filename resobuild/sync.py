@@ -131,7 +131,8 @@ class Syncer:
         self.pending_meshes: list[tuple[convert.MeshData, dict]] = []
         self.pending_textures: list[tuple[str, dict]] = []
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
-                                     "chunks sent", "meshes imported", "textures imported", "materials changed")}
+                                     "chunks sent", "instances sent", "meshes imported", "textures imported",
+                                     "materials changed")}
 
     # ------------------------------------------------------------------ helpers
     def known_members(self, type_name: str) -> set[str]:
@@ -243,10 +244,11 @@ class Syncer:
         info = convert.material_info(mat)
         tex = self.texture(info.image, info.point_filter) if info.image else None
         type_name = "UnlitMaterial" if info.unlit else "PBS_Metallic"
-        digest = _h(type_name, info.color, info.alpha_clip, tex and self._tex_tag_of(tex))
+        digest = _h(type_name, info.color, info.alpha_clip, info.alpha_blend, tex and self._tex_tag_of(tex))
         tag = f"rb:mat:{uid}:{digest}"
         self.used.add(f"rb:mat:{uid}")
-        col, blend = colorx(*info.color), enum("Cutout" if info.alpha_clip else "Opaque", "BlendMode")
+        col = colorx(*info.color)
+        blend = enum("Alpha" if info.alpha_blend else "Cutout" if info.alpha_clip else "Opaque", "BlendMode")
         if info.unlit:
             members = {"TintColor": col, "BlendMode": blend, "Texture": ref(tex)}
         else:
@@ -361,8 +363,18 @@ class Syncer:
                                               "Type": enum("Static", "ColliderType"), "CharacterCollider": b(True)})
 
     def _mats(self, obj, data):
+        """Material per submesh: the object's slot when it has one, else the evaluated mesh's own (merged scatter
+        and other realized instances bring their materials with them)."""
+        if not data:
+            return []
         slots = obj.material_slots
-        return [slots[i].material if i < len(slots) else None for i in (data.material_indices if data else [])]
+        out = []
+        for i in data.material_indices:
+            m = slots[i].material if i < len(slots) else None
+            if m is None and i < len(data.materials):
+                m = data.materials[i]
+            out.append(m)
+        return out
 
     def _stale(self, mats, mat_uids, data):
         """Something the slot points at is gone: a replaced material or a mesh asset deleted in-world."""
@@ -445,7 +457,54 @@ class Syncer:
         for key, old in old_chunks.items():
             if key not in pieces:
                 self.q.remove_slot(old["id"])
+
+        # instances (scatter layers in Instances mode): child slots tagged rb:inst:<n>:<hash>, each pointing at
+        # its source object's shared mesh asset
+        old_insts = {_tag(c).split(":")[2]: c for c in (slot or {}).get("children") or []
+                     if _tag(c).startswith("rb:inst:")}
+        insts = self.instances.get(obj.name, [])
+        inv = obj.matrix_world.inverted()
+        for n, (src, mw) in enumerate(insts):
+            sdata, smats, skind, sbox = self._source(src, depsgraph)
+            ipos, irot, isca = convert.transform(inv @ mw)
+            itag = f"rb:inst:{n}:" + _h(sdata.digest[:16] if sdata else None,
+                                       [mat_uids.get(m, "default") for m in smats], skind, sbox)
+            old = old_insts.get(str(n))
+            if sdata:
+                self.mesh(sdata, src.name)
+            if old is None:
+                isid = self.q.add_slot(sid, src.name, position=ipos, rotation=irot, scale=isca, tag=itag)
+                self.jobs.append(_Job(isid, False, sdata, smats, skind, False, sbox))
+                self.stats["instances sent"] += 1
+                continue
+            changes = {}
+            for key, want, axes in (("position", ipos, "xyz"), ("rotation", irot, "xyzw"), ("scale", isca, "xyz")):
+                have = _val(old, key) or {}
+                if any(abs(have.get(a, 0) - w) > EPS for a, w in zip(axes, want)):
+                    changes[key] = want
+            rebuild_i = _tag(old) != itag or force or self._stale(smats, mat_uids, sdata)
+            if rebuild_i:
+                changes["tag"] = itag
+                changes["name"] = src.name
+                self.jobs.append(_Job(old["id"], True, sdata, smats, skind, False, sbox))
+            if changes:
+                self.q.update_slot(old["id"], **changes)
+                self.stats["instances sent"] += 1
+        for key, old in old_insts.items():
+            if int(key) >= len(insts):
+                self.q.remove_slot(old["id"])
         return sid
+
+    def _source(self, src, depsgraph):
+        """Mesh data, materials, collider kind and box of an instanced source object (cached per sync)."""
+        key = src.original.name
+        if key not in self.source_cache:
+            arrays = convert.mesh_arrays(src, depsgraph)
+            data = convert.pack(arrays) if arrays is not None else None
+            orig = src.original
+            kind = str(convert.setting(orig, "reso_collider", "none")).lower()
+            self.source_cache[key] = (data, self._mats(orig, data), kind, self._box(orig) if kind == "box" else None)
+        return self.source_cache[key]
 
     def build_components(self, mat_uids):
         """Read the current components of every existing slot being rebuilt (one batch), then queue the rebuilds."""
@@ -478,6 +537,20 @@ class Syncer:
         objs = [o for o in collection.all_objects]
         obj_uids = ensure_uids(objs)
         mats = {s.material for o in objs for s in o.material_slots if s.material}
+        # scatter layers bring their sources' materials (merged meshes carry them; instances use them)
+        self.instances: dict[str, list] = {}
+        self.source_cache: dict = {}
+        for o in objs:
+            sc = getattr(o, "reso_scatter", None)
+            if sc is not None and sc.collection is not None:
+                mats |= {s.material for so in sc.collection.all_objects for s in so.material_slots if s.material}
+        inst_mode = {o.name for o in objs if getattr(getattr(o, "reso_scatter", None), "mode", "") == "INSTANCES"
+                     and o.reso_scatter.collection is not None}
+        if inst_mode:
+            for inst in depsgraph.object_instances:
+                if inst.is_instance and inst.parent is not None and inst.parent.original.name in inst_mode:
+                    self.instances.setdefault(inst.parent.original.name, []).append(
+                        (inst.object.original, inst.matrix_world.copy()))  # iterator refs die after the loop
         mat_uids = ensure_uids(sorted(mats, key=lambda m: m.name))
         in_set = set(objs)
         # assets: materials first, so a material replaced because lit/unlit flipped is known before any object
