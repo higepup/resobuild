@@ -348,18 +348,39 @@ and the commit messages that introduced each change.
 
 ## Known limits and open items
 
-- **Change-tracking cache is in memory only.** After a Blender restart or add-on reload, the first sync (and,
-  if it creates the root, the second) converts everything. Results are the same, just slower.
+### Known bugs
+
 - **Dirty marks are global, the cache is per collection.** Every sync clears all dirty marks, but cache entries
   are kept per `(URL, collection)`. So an object in collection B that is edited, then left unsynced while
   collection A is synced, can be reused unchanged on the next sync of B. Rebuild all, or any edit to the object,
   sends it again.
-- **Generation re-runs every tile on a layer change.** Caching per tile would only pay off for local layers
-  (splines).
 - **The stack's Tile Size and Tile Overlap have no UI.** They're set from Python (`obj.reso_stack.tile_size`,
   `.apron`).
 - **Snapshots and thumbnails don't persist.** They live in memory per object name; reopen the file or rename
   the terrain and you need to Generate again to see them.
+- **Syncing the whole scene sends excluded objects.** With the panel's Collection empty, the scene collection
+  is synced, and `Syncer.run` takes `collection.all_objects`. That includes objects in collections excluded from
+  the view layer, such as the `RB Assets/<Kind>` scatter sources. Their slots are active, because `sync_object`
+  only checks the object's own `hide_render`, and `asset_collection()` sets `hide_render` on the collection, not
+  on its objects. So every asset variant shows up in Resonite at its own position (the origin). Workaround: set
+  the Collection explicitly to one that doesn't contain `RB Assets`.
+- **Add Scatter Layer can pick a source that contains the scatter object.** `RESOBUILD_OT_add_scatter` uses the
+  active collection as the source when it has objects. That is usually the terrain's collection, and
+  `add_scatter()` links the new scatter object into the terrain's collections. Blender's Collection Info node
+  then refuses the collection ("Collection contains current object"), the depsgraph reports a dependency cycle,
+  and the layer stays empty; it does not scatter the terrain over itself. Workaround: pick the scatter
+  collection by hand in the layer's settings (or make the source collection active before adding the layer).
+- **The overlay's Chunks channel shows chunks for unchunked objects.** `channel_values()` falls back to 16 m
+  when `reso_chunk` is 0, but sync sends such an object as one mesh. For chunked objects the chunks match
+  `convert.split` (same triangle centres, same axes and `i_j` keys). Workaround: read the channel only on
+  objects with Chunk Size > 0 (Add Terrain sets 16 m).
+
+### Limits
+
+- **Change-tracking cache is in memory only.** After a Blender restart or add-on reload, the first sync (and,
+  if it creates the root, the second) converts everything. Results are the same, just slower.
+- **Generation re-runs every tile on a layer change.** Caching per tile would only pay off for local layers
+  (splines).
 - **The overlay needs a GPU window.** The draw handlers are only registered when Blender isn't in background
   mode; headless runs can test the data but not the drawing.
 - **ResoniteLink's port changes between sessions.** Read it from the Session dash each time. Looking it up
