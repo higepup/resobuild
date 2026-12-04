@@ -29,6 +29,9 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Water:** a chunked pixel-water plane at any level; the beach follows the water line.
 - **Scatter layers:** place trees, rocks or any collection over a terrain by surface layer, height, slope and
   masks, with Poisson spacing, clustering and random scale and rotation.
+- **Visualisation:** per-layer thumbnails, step-by-step preview of the layer stack, and a terrain overlay
+  shader (height, slope, flow, sediment, wetness, curvature, layer output/mask, surface layers, chunks) with
+  contour lines.
 - **Procedural assets and Populate:** seeded low-poly pixel-art pines, trees, bushes, rocks, grass tufts and
   stumps; one click scatters a starter ecosystem over a terrain.
 - Shared meshes, materials and textures are imported once and reused.
@@ -100,6 +103,18 @@ The *ResoBuild Terrain* modifier does the final shaping. Adjust it in the modifi
 | Height / Noise Scale / Detail / Seed | extra modifier noise (presets set Height to 0) |
 
 UVs are projected per face, so pixels stay one size on slopes and walls.
+
+### Seeing what the generator does
+
+- **Layer thumbnails:** after *Generate*, every terrain layer in the list gets a thumbnail of the terrain after it,
+  and the selected layer shows its **Output** (what it added in red or removed in blue: the noise itself, or
+  where erosion carved and deposited), its **Mask** if it has one, and the **Result**.
+- **Preview Up To Layer:** generate only down to the selected layer and click through the list to watch the
+  terrain build up. Turn it off before syncing.
+- **Terrain Overlay:** colours the terrain in the 3D view, in any shading mode, by a channel: height, slope,
+  flow, sediment, wetness, curvature, the selected layer's output, mask or result, surface layers, or the chunks
+  it syncs as. Contour lines, opacity, an automatic or fixed range, and a colour-bar legend. The overlay is
+  drawn on top and never changes the mesh, so nothing of it reaches Resonite.
 
 ### Surface layers
 

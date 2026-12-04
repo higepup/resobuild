@@ -102,9 +102,24 @@ class HeightLayer(bpy.types.PropertyGroup):
     mask_scale: FloatProperty(name="Mask Scale", default=60.0, min=0.1, update=_changed)
 
 
+def _preview_changed(self, context):
+    obj = self.id_data
+    if isinstance(obj, bpy.types.Object):
+        generate(obj)
+
+
+def _active_changed(self, context):
+    obj = self.id_data
+    if isinstance(obj, bpy.types.Object) and self.preview_upto:
+        generate(obj)
+    if isinstance(obj, bpy.types.Object):
+        from . import viz
+        viz.mark_dirty()
+
+
 class StackSettings(bpy.types.PropertyGroup):
     layers: CollectionProperty(type=HeightLayer)
-    active: IntProperty(default=0)
+    active: IntProperty(default=0, update=_active_changed)
     cell: FloatProperty(name="Resolution", default=0.5, min=0.05, max=16.0, unit="LENGTH", update=_changed,
                         description="Simulation metres per cell (finer = more detail, slower)")
     seed: IntProperty(name="World Seed", default=0, update=_changed, description="Added to every layer's seed")
@@ -114,6 +129,9 @@ class StackSettings(bpy.types.PropertyGroup):
                              description="Terrains bigger than this are generated in tiles")
     apron: FloatProperty(name="Tile Overlap", default=64.0, min=4.0, unit="LENGTH", update=_changed,
                          description="Overlap between tiles; wider matches erosion across tiles better")
+    preview_upto: BoolProperty(name="Preview Up To Layer", default=False, update=_preview_changed,
+                               description="Generate only down to the selected layer, to see how the terrain builds up "
+                                           "(turn off before syncing the final terrain)")
     last_hash: StringProperty(options={"HIDDEN", "SKIP_SAVE"})
     last_time: FloatProperty(options={"HIDDEN", "SKIP_SAVE"})
 
@@ -242,25 +260,48 @@ def _params_hash(obj, bounds):
             d[key] = None if o is None else (o.name, _curve_points(o, obj).round(3).tolist() if key == "curve"
                                             else (o.name, tuple(o.size)))
         rows.append(d)
-    return hashlib.sha256(json.dumps([rows, s.cell, s.seed, s.tile_size, s.apron, bounds],
+    upto = s.active if s.preview_upto else None
+    return hashlib.sha256(json.dumps([rows, s.cell, s.seed, s.tile_size, s.apron, bounds, upto],
                                      default=str, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def evaluate(obj) -> hf.Field:
-    """Run the stack and return the Field (with masks) over the object's footprint."""
+def run_layers(s):
+    """(index, layer) pairs to run: the enabled ones, stopping at the selected layer when previewing."""
+    out = []
+    for i, ly in enumerate(s.layers):
+        if ly.enabled:
+            out.append((i, ly))
+        if s.preview_upto and i == s.active:
+            break
+    return out
+
+
+def evaluate(obj, record=None, cell=None, allow_tiles=True) -> hf.Field:
+    """Run the stack and return the Field (with masks) over the object's footprint.
+
+    record: optional list; gets one snapshot per layer run ({index, name, kind, delta, mask, after}) for the
+    visualisation tools. Snapshots are only taken untiled (pass allow_tiles=False and a coarser cell for big
+    terrains)."""
     s = obj.reso_stack
     bounds = _bounds(obj)
-    layers = [ly for ly in s.layers if ly.enabled]
+    layers = run_layers(s)
+    cell = cell or s.cell
 
     def build(field):
-        for ly in layers:
+        for i, ly in layers:
+            if record is not None:
+                before = field.h.copy()
+                mask = _layer_mask(field, ly)
             _apply(field, ly, s.seed, obj, bounds)
+            if record is not None:
+                record.append({"index": i, "name": ly.name, "kind": ly.kind, "delta": field.h - before,
+                               "mask": mask, "after": field.h.copy()})
         return field
 
     x0, y0, sx, sy = bounds
-    if max(sx, sy) > s.tile_size:
-        return hf.run_tiled(build, bounds, s.tile_size, s.apron, s.cell)
-    return build(hf.Field((x0, y0), (sx, sy), s.cell))
+    if allow_tiles and max(sx, sy) > s.tile_size:
+        return hf.run_tiled(build, bounds, s.tile_size, s.apron, cell)
+    return build(hf.Field((x0, y0), (sx, sy), cell))
 
 
 def _write_attr(me, name, values):
@@ -284,7 +325,14 @@ def generate(obj, force=False) -> dict:
     if not force and h == s.last_hash and obj.data.attributes.get("rb_height") is not None:
         return {"skipped": True}
     t0 = time.perf_counter()
-    field = evaluate(obj)
+    snapshots = []
+    x0, y0, sx, sy = bounds
+    tiled = max(sx, sy) > s.tile_size
+    field = evaluate(obj, record=None if tiled else snapshots)
+    if tiled:  # snapshots for the visualisation from a quick coarse untiled pass
+        evaluate(obj, record=snapshots, cell=max(sx, sy) / 256, allow_tiles=False)
+    from . import viz
+    viz.store(obj, snapshots, (x0, y0, sx, sy))
     me = obj.data
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
@@ -394,7 +442,12 @@ class RESOBUILD_UL_stack(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         row = layout.row(align=True)
         row.prop(item, "enabled", text="")
-        row.label(text=item.name, icon="MOD_DISPLACE" if item.kind in GENERATORS else "MODIFIER")
+        from . import viz
+        icon = viz.icon_id(data.id_data, index, "result")
+        if icon:
+            row.label(text=item.name, icon_value=icon)
+        else:
+            row.label(text=item.name, icon="MOD_DISPLACE" if item.kind in GENERATORS else "MODIFIER")
 
 
 class RESOBUILD_OT_stack_generate(bpy.types.Operator):
@@ -499,6 +552,10 @@ def draw(layout, obj):
     r = box.row(align=True)
     r.operator("resobuild.stack_generate", icon="FILE_REFRESH")
     r.prop(s, "auto", toggle=True)
+    r = box.row(align=True)
+    r.prop(s, "preview_upto", toggle=True, icon="HIDE_OFF")
+    if s.preview_upto:
+        r.label(text="Partial terrain: turn off before syncing", icon="ERROR")
     if s.last_time:
         box.label(text=f"Last generate: {s.last_time:.2f} s")
     sub = box.column(align=True)
@@ -507,6 +564,8 @@ def draw(layout, obj):
     if not s.layers or s.active >= len(s.layers):
         return
     ly = s.layers[s.active]
+    from . import viz
+    viz.draw_layer_thumbs(box, obj, s.active)
     col = box.column()
     col.prop(ly, "name")
     col.prop(ly, "kind")

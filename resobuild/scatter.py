@@ -359,7 +359,7 @@ class RESOBUILD_OT_add_scatter(bpy.types.Operator):
         terrain = context.active_object
         coll = context.collection if context.collection and context.collection.objects else None
         obj = add_scatter(context, terrain, coll)
-        for o in context.selected_objects:
+        for o in context.view_layer.objects.selected:
             o.select_set(False)
         obj.select_set(True)
         context.view_layer.objects.active = obj

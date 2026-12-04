@@ -96,7 +96,7 @@ if bpy is not None:
                 obj.reso_stack.seed = int(self.seed)
                 stack.apply_preset(obj, self.preset)
             obj.location = context.scene.cursor.location
-            for o in context.selected_objects:
+            for o in context.view_layer.objects.selected:
                 o.select_set(False)
             obj.select_set(True)
             context.view_layer.objects.active = obj
@@ -113,6 +113,8 @@ if bpy is not None:
     def _on_depsgraph(scene, depsgraph):
         from . import sync as _sync
         _sync.note_updates(depsgraph)  # change tracking for every sync, auto or manual
+        from . import viz as _viz
+        _viz.note_updates(depsgraph)
         if _auto["busy"] or not getattr(scene, "reso_auto", False):
             return
         if not any(isinstance(u.id, _RELEVANT) for u in depsgraph.updates):
@@ -184,6 +186,8 @@ if bpy is not None:
             if obj and obj.type == "MESH" and (obj.reso_surface.layers or obj.modifiers.get("ResoBuild Terrain")):
                 from . import stack
                 stack.draw(layout, obj)
+                from . import viz
+                viz.draw_panel(layout, context)
                 from . import surface
                 surface.draw(layout, obj)
                 row = layout.row(align=True)
@@ -233,10 +237,11 @@ if bpy is not None:
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
-        from . import assets, scatter, stack, surface, water
+        from . import assets, scatter, stack, surface, viz, water
         for c in assets.classes:
             bpy.utils.register_class(c)
         stack.register()
+        viz.register()
         surface.register()
         scatter.register()
         water.register()
@@ -257,7 +262,8 @@ if bpy is not None:
             bpy.app.timers.unregister(_auto_tick)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
-        from . import assets, scatter, stack, surface, water
+        from . import assets, scatter, stack, surface, viz, water
+        viz.unregister()
         water.unregister()
         scatter.unregister()
         surface.unregister()
