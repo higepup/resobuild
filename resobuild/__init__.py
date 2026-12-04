@@ -111,14 +111,20 @@ if bpy is not None:
 
     @persistent
     def _on_depsgraph(scene, depsgraph):
-        from . import sync as _sync
+        from . import convert as _convert, sync as _sync
+        if _convert.measuring_shapes:  # a sync is moving shape keys to measure them; nothing was edited
+            return
         _sync.note_updates(depsgraph)  # change tracking for every sync, auto or manual
         from . import viz as _viz
         _viz.note_updates(depsgraph)
         if _auto["busy"] or not getattr(scene, "reso_auto", False):
             return
         if not any(isinstance(u.id, _RELEVANT) for u in depsgraph.updates):
-            return
+            # hiding with the eye icon only sends a scene update: sync when viewport visibility changed
+            vis = _sync.visibility_signature(scene)
+            if vis == _auto.get("vis"):
+                return
+            _auto["vis"] = vis
         _auto["last_edit"] = time.monotonic()
         if not _auto["timer"]:
             _auto["timer"] = True
@@ -183,6 +189,9 @@ if bpy is not None:
                     row.prop(mat, "reso_unlit")
                     row.prop(mat, "reso_cutout")
                     row.prop(mat, "reso_alpha")
+            if obj and obj.type in {"MESH", "CURVE"}:
+                from . import surface
+                surface.draw_brush(layout, obj)
             if obj and obj.type == "MESH" and (obj.reso_surface.layers or obj.modifiers.get("ResoBuild Terrain")):
                 from . import stack
                 stack.draw(layout, obj)

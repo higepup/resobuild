@@ -17,7 +17,8 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
     procedural assets.
   - `viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
   - `__init__.py`: add-on registration, properties, operators, sidebar panel, auto-sync.
-- `tools/`: test scripts, `shot_viz.py` (overlay screenshots) and the dev install scripts.
+- `tools/`: test scripts, `fakeworld.py` (an in-memory Resonite world for sync tests that don't need Resonite),
+  `shot_viz.py` (overlay screenshots) and the dev install scripts.
 - `docs/`: this page and [ARCHITECTURE.md](ARCHITECTURE.md). User documentation (features, usage, the art
   workflow) is in the [wiki](https://github.com/higepup/resobuild/wiki).
 
@@ -72,6 +73,8 @@ They leave their scene in the world to look at.
 | `test_viz_persist.py` | no | no | Tiling settings in the stack panel, one chunk for unchunked objects, snapshots and thumbnails surviving a rename, save + reopen and a duplicate. |
 | `test_scatter_source.py` | no | no | Add Scatter Layer never picks a source holding the terrain or the layer (falls back to `RB Assets`, warns otherwise); the Collection picker refuses such collections. |
 | `test_sync_bugs.py` | no | no | Sync against an in-memory fake world: an edit in collection B survives a sync of A, a failed sync keeps edits, the default material survives reuse, a scene sync skips excluded and render-disabled collections while their scatter instances still work. |
+| `test_shapes_visibility.py` | no | no | Against the fake world: shape keys become blendshapes on a `SkinnedMeshRenderer` (basis with keys at 0, deltas through modifiers), value changes update only the weights, lost weights are repaired, chunked objects bake; slots follow the eye icon, the viewport toggle, hidden collections and render visibility, collision-only objects only render visibility. |
+| `test_surface_brushes.py` | no | no | Surface layer brushes against the fake world: paint and erase per layer, paint wins over rules, the later layer wins on overlap, paint on the base layer, path brushes, moving and deleting brushes, scatter following painted areas, sync skipping `RB Brushes`, the brush panel's way back to the terrain. |
 | `test_terrain.py` | optional | `--preview` renders | Add Terrain defaults. With a URL: 16 chunks, no-op sends nothing, a local edit re-sends only its chunks, LOD groups and 48 mesh assets, chunking off and on. |
 | `test_world.py` | optional | `--preview` renders | Preset terrain + water + Populate: every layer placed something, under 400k scatter triangles, nothing below the water line. With a URL: sync, no-op resync, terrain chunks with 3 LOD levels, scatter chunks with a cull-only LOD group. |
 | `test_scale.py` | optional | no | A 1 km world end to end with timings: tiled generation (under 60 s), LOD triangle counts, scatter triangles. With a URL: first sync (under 120 s) and no-op resyncs (under 3 s, everything reused). |
@@ -93,6 +96,8 @@ blender -b --factory-startup --python tools/test_viz.py
 blender -b --factory-startup --python tools/test_viz_persist.py [-- --blend PATH]
 blender -b --factory-startup --python tools/test_scatter_source.py
 blender -b --factory-startup --python tools/test_sync_bugs.py
+blender -b --factory-startup --python tools/test_shapes_visibility.py
+blender -b --factory-startup --python tools/test_surface_brushes.py
 blender -b --factory-startup --python tools/spike.py -- --dry-run
 
 # Resonite optional (pass the URL to sync)

@@ -7,6 +7,9 @@ the ones before it on faces that match all of its enabled rules:
   mask range (a point attribute such as rb_flow / rb_deposit / rb_wet / rb_curv written by the terrain
               generator, or any attribute name you like; missing attributes read as 0)
   breakup: noise that jitters the borders (height ±2 m, slope ±10°, mask ±0.2 at breakup 1)
+Brushes are objects seen from straight above (in the terrain's object space): a layer's erase brushes switch its
+rules off under them, and its paint brushes force it on under them, over every layer's rules (among overlapping
+paint brushes the later layer wins). Paint on the base layer forces the base material. Beveled curves paint a band.
 The rules run in Geometry Nodes, so materials follow sculpting live. Changing a layer rebuilds the node group.
 """
 from __future__ import annotations
@@ -17,6 +20,7 @@ import bpy
 import numpy as np
 from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProperty, IntProperty,
                        PointerProperty, StringProperty)
+from mathutils import Vector
 
 from . import terrain
 
@@ -30,6 +34,11 @@ def _changed(self, context):
     obj = self.id_data
     if isinstance(obj, bpy.types.Object):
         rebuild(obj)
+
+
+def _brush_poll(self, coll):
+    """Refuse collections holding the terrain itself (Collection Info would make a dependency cycle)."""
+    return not any(o == self.id_data for o in coll.all_objects)
 
 
 class SurfaceLayer(bpy.types.PropertyGroup):
@@ -51,6 +60,11 @@ class SurfaceLayer(bpy.types.PropertyGroup):
                            description="Noise on the borders so they don't follow the grid")
     breakup_scale: FloatProperty(name="Breakup Scale", default=0.15, min=0.001, update=_changed,
                                  description="Noise frequency per metre")
+    brushes: PointerProperty(name="Paint brushes", type=bpy.types.Collection, poll=_brush_poll, update=_changed,
+                             description="Faces under any of these objects (seen from above) get this layer, "
+                                         "whatever the rules of any layer say")
+    erase_brushes: PointerProperty(name="Erase brushes", type=bpy.types.Collection, poll=_brush_poll,
+                                   update=_changed, description="This layer's rules are off under these objects")
 
 
 class SurfaceSettings(bpy.types.PropertyGroup):
@@ -129,13 +143,62 @@ def build_group(obj):
     L.new(face(nrm.outputs[0], "FLOAT_VECTOR", -1250, 200), nsep.inputs[0])
     slope = math("ARCCOSINE", math("MINIMUM", nsep.outputs["Z"], 1.0, -950, 200), None, -800, 200)
 
+    def brush_hit(coll, nz, breakup, x, y):
+        """Face field: a ray straight down through the face centre hits an object of `coll` (terrain space).
+        With breakup the ray's XY origin is jittered by up to breakup * 1.5 m so edges don't follow the grid."""
+        ci = N.new("GeometryNodeCollectionInfo")
+        ci.transform_space, ci.location = "RELATIVE", (x, y)
+        ci.inputs["Collection"].default_value = coll
+        ci.inputs["Separate Children"].default_value = False
+        ci.inputs["Reset Children"].default_value = False
+        ri = N.new("GeometryNodeRealizeInstances")
+        ri.location = (x + 150, y)
+        L.new(ci.outputs[0], ri.inputs[0])
+        top = N.new("ShaderNodeCombineXYZ")
+        top.location = (x + 150, y - 120)
+        L.new(sep.outputs["X"], top.inputs["X"])
+        L.new(sep.outputs["Y"], top.inputs["Y"])
+        top.inputs["Z"].default_value = 1e5
+        origin = top.outputs[0]
+        if nz is not None:
+            k = 2.0 * breakup * 1.5
+            off = N.new("ShaderNodeVectorMath")
+            off.operation, off.location = "MULTIPLY_ADD", (x + 300, y - 120)  # (colour - 0.5) * k, Z untouched
+            L.new(face(nz.outputs["Color"], "FLOAT_VECTOR", x + 150, y - 240), off.inputs[0])
+            off.inputs[1].default_value = (k, k, 0.0)
+            off.inputs[2].default_value = (-0.5 * k, -0.5 * k, 0.0)
+            add = N.new("ShaderNodeVectorMath")
+            add.operation, add.location = "ADD", (x + 450, y - 120)
+            L.new(origin, add.inputs[0])
+            L.new(off.outputs[0], add.inputs[1])
+            origin = add.outputs[0]
+        rc = N.new("GeometryNodeRaycast")
+        rc.location = (x + 600, y)
+        L.new(ri.outputs[0], rc.inputs["Target Geometry"])
+        L.new(origin, rc.inputs["Source Position"])
+        rc.inputs["Ray Direction"].default_value = (0.0, 0.0, -1.0)
+        rc.inputs["Ray Length"].default_value = 2e5
+        return face(rc.outputs["Is Hit"], "BOOLEAN", x + 750, y)
+
+    def pick(cond, index, i, x, y):
+        sw = N.new("GeometryNodeSwitch")
+        sw.input_type, sw.location = "INT", (x, y)
+        L.new(cond, sw.inputs["Switch"])
+        if index is None:
+            sw.inputs["False"].default_value = 0
+        else:
+            L.new(index, sw.inputs["False"])
+        sw.inputs["True"].default_value = i
+        return sw.outputs[0]
+
     index = None  # int field; None = constant 0
+    paints = []  # (layer index, brush hit field), applied after every layer's rules
     layers = [ly for ly in obj.reso_surface.layers if ly.enabled]
-    for i, ly in enumerate(layers[1:], start=1):
+    for i, ly in enumerate(layers):
         y = -300 * i
         x = -600
-        noise_out = None
-        if ly.breakup > 0:
+        nz = noise_out = None
+        if ly.breakup > 0 and (i > 0 or ly.brushes):
             sc = N.new("ShaderNodeVectorMath")
             sc.operation, sc.location = "SCALE", (x - 200, y)
             L.new(pos.outputs[0], sc.inputs[0])
@@ -154,6 +217,10 @@ def build_group(obj):
                 return v
             return math("ADD", v, math("MULTIPLY", noise_out, amount, x + 350, yy), x + 450, yy)
 
+        if ly.brushes:
+            paints.append((i, brush_hit(ly.brushes, nz, ly.breakup, x - 400, y - 240)))
+        if i == 0:
+            continue  # base layer: no rules
         cond = None
         if ly.use_height:
             cond = both(cond, in_range(jitter(height, 2.0, y), ly.height_min, ly.height_max, x + 600, y),
@@ -168,17 +235,17 @@ def build_group(obj):
             na.inputs["Name"].default_value = attr
             mv = jitter(face(na.outputs["Attribute"], "FLOAT", x + 150, y - 160), 0.2, y - 160)
             cond = both(cond, in_range(mv, ly.mask_min, ly.mask_max, x + 600, y - 160), x + 900, y - 160)
+        if cond is not None and ly.erase_brushes:
+            n = N.new("FunctionNodeBooleanMath")
+            n.operation, n.location = "NIMPLY", (x + 1000, y)  # rules and not erased
+            L.new(cond, n.inputs[0])
+            L.new(brush_hit(ly.erase_brushes, nz, ly.breakup, x + 100, y - 240), n.inputs[1])
+            cond = n.outputs[0]
         if cond is None:
-            continue  # no rules: never paints (layer 1 is the only unconditional one)
-        sw = N.new("GeometryNodeSwitch")
-        sw.input_type, sw.location = "INT", (x + 1100, y)
-        L.new(cond, sw.inputs["Switch"])
-        if index is None:
-            sw.inputs["False"].default_value = 0
-        else:
-            L.new(index, sw.inputs["False"])
-        sw.inputs["True"].default_value = i
-        index = sw.outputs[0]
+            continue  # no rules: only its paint brushes give it faces (layer 1 is the only unconditional one)
+        index = pick(cond, index, i, x + 1100, y)
+    for i, hit in paints:
+        index = pick(hit, index, i, 1100, -300 * i)
 
     smi = N.new("GeometryNodeSetMaterialIndex")
     smi.location = (1300, 0)
@@ -335,6 +402,91 @@ class RESOBUILD_OT_surface_move(bpy.types.Operator):
         return {"FINISHED"}
 
 
+BRUSHES = "RB Brushes"
+
+
+def brush_collection(obj, ly, erase=False):
+    """The layer's paint (or erase) brush collection; on first use a new one in `RB Brushes`, which is linked
+    under the scene collection and disabled for render, so sync skips it and it never renders."""
+    prop = "erase_brushes" if erase else "brushes"
+    coll = getattr(ly, prop)
+    if coll is not None:
+        return coll
+    scene = bpy.context.scene
+    root = bpy.data.collections.get(BRUSHES) or bpy.data.collections.new(BRUSHES)
+    root.hide_render = True
+    if root not in scene.collection.children_recursive:
+        scene.collection.children.link(root)
+    coll = bpy.data.collections.new(f"{obj.name} {ly.name}" + (" Erase" if erase else ""))
+    coll.hide_render = True
+    root.children.link(coll)
+    setattr(ly, prop, coll)
+    return coll
+
+
+def _brush_data(shape, name):
+    """Brush geometry centred on the origin: a filled 4 m circle, an 8 m plane or a 16 m path 3 m wide."""
+    if shape == "PATH":
+        cu = bpy.data.curves.new(name, "CURVE")
+        cu.dimensions, cu.bevel_depth, cu.bevel_resolution = "3D", 1.5, 2
+        sp = cu.splines.new("BEZIER")
+        sp.bezier_points.add(2)
+        for p, x in zip(sp.bezier_points, (-8.0, 0.0, 8.0)):
+            p.co = (x, 0.0, 0.0)
+            p.handle_left_type = p.handle_right_type = "AUTO"
+        return cu
+    me = bpy.data.meshes.new(name)
+    if shape == "PLANE":
+        verts = [(-4, -4, 0), (4, -4, 0), (4, 4, 0), (-4, 4, 0)]
+    else:
+        verts = [(4 * math.cos(a), 4 * math.sin(a), 0) for a in np.linspace(0, 2 * math.pi, 32, endpoint=False)]
+    me.from_pydata(verts, [], [list(range(len(verts)))])
+    return me
+
+
+class RESOBUILD_OT_surface_brush_add(bpy.types.Operator):
+    """Add a brush object above the terrain at the 3D cursor: faces under it get (or lose) the active layer"""
+    bl_idname = "resobuild.surface_brush_add"
+    bl_label = "Add Surface Brush"
+    bl_options = {"REGISTER", "UNDO"}
+    kind: EnumProperty(name="Kind", items=[("PAINT", "Paint", "Faces under it get this layer"),
+                                           ("ERASE", "Erase", "This layer's rules are off under it")])
+    shape: EnumProperty(name="Shape", items=[("CIRCLE", "Circle", "Filled circle, 4 m radius"),
+                                             ("PLANE", "Plane", "8 m square"),
+                                             ("PATH", "Path", "Beveled curve: a band 3 m wide")])
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == "MESH" and len(obj.reso_surface.layers) > 0
+
+    def execute(self, context):
+        obj = context.active_object
+        s = obj.reso_surface
+        ly = s.layers[min(s.active, len(s.layers) - 1)]
+        erase = self.kind == "ERASE"
+        if erase and s.active == 0:
+            self.report({"WARNING"}, "The base layer has no rules to erase")
+            return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        coll = brush_collection(obj, ly, erase)
+        ev = obj.evaluated_get(context.evaluated_depsgraph_get())
+        top = max((ev.matrix_world @ Vector(c)).z for c in ev.bound_box)
+        name = ("Erase " if erase else "Brush ") + ly.name
+        brush = bpy.data.objects.new(name, _brush_data(self.shape, name))
+        cur = context.scene.cursor.location
+        brush.location = (cur.x, cur.y, top + 1.0)
+        brush.display_type, brush.hide_render = "WIRE", True
+        coll.objects.link(brush)
+        for o in context.view_layer.objects:
+            o.select_set(False)
+        brush.select_set(True)
+        context.view_layer.objects.active = brush
+        rebuild(obj)
+        return {"FINISHED"}
+
+
 def draw(layout, obj):
     s = obj.reso_surface
     box = layout.box()
@@ -354,7 +506,66 @@ def draw(layout, obj):
     col.prop(ly, "material")
     if s.active == 0:
         col.label(text="Base layer: covers everything else")
-        return
+    else:
+        _draw_rules(col, ly)
+    sub = col.box()
+    sub.label(text="Brushes", icon="BRUSH_DATA")
+    for prop, kind in (("brushes", "PAINT"), ("erase_brushes", "ERASE"))[:1 if s.active == 0 else 2]:
+        sub.prop(ly, prop, text="Paint" if kind == "PAINT" else "Erase")
+        r = sub.row(align=True)
+        for shape, text in (("CIRCLE", "Circle"), ("PLANE", "Plane"), ("PATH", "Path")):
+            op = r.operator("resobuild.surface_brush_add", text=text)
+            op.kind, op.shape = kind, shape
+
+
+def brush_owner(brush):
+    """(terrain, layer index, erase) for an object in some layer's brush collection, else None."""
+    for t in bpy.data.objects:
+        if t.type != "MESH" or not t.reso_surface.layers:
+            continue
+        for i, ly in enumerate(t.reso_surface.layers):
+            for prop, erase in (("brushes", False), ("erase_brushes", True)):
+                coll = getattr(ly, prop)
+                if coll is not None and brush.name in coll.all_objects:
+                    return t, i, erase
+    return None
+
+
+class RESOBUILD_OT_surface_brush_terrain(bpy.types.Operator):
+    """Select the terrain this brush paints, with its layer active"""
+    bl_idname = "resobuild.surface_brush_terrain"
+    bl_label = "Select Terrain"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        owner = brush_owner(context.active_object) if context.active_object else None
+        if owner is None:
+            return {"CANCELLED"}
+        terrain, i, _ = owner
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for o in context.selected_objects:
+            o.select_set(False)
+        terrain.select_set(True)
+        context.view_layer.objects.active = terrain
+        terrain.reso_surface.active = i
+        return {"FINISHED"}
+
+
+def draw_brush(layout, obj):
+    """The panel for an active brush object; False if it isn't one."""
+    owner = brush_owner(obj)
+    if owner is None:
+        return False
+    terrain, i, erase = owner
+    box = layout.box()
+    box.label(text=f"{'Erase' if erase else 'Paint'} brush: {terrain.name} › {terrain.reso_surface.layers[i].name}",
+              icon="BRUSH_DATA")
+    box.operator("resobuild.surface_brush_terrain", icon="BACK")
+    return True
+
+
+def _draw_rules(col, ly):
     for use, lo, hi in (("use_height", "height_min", "height_max"), ("use_slope", "slope_min", "slope_max")):
         r = col.row(align=True)
         r.prop(ly, use)
@@ -375,7 +586,8 @@ def draw(layout, obj):
 
 
 classes = (SurfaceLayer, SurfaceSettings, RESOBUILD_UL_surface, RESOBUILD_OT_surface_add,
-           RESOBUILD_OT_surface_remove, RESOBUILD_OT_surface_move)
+           RESOBUILD_OT_surface_remove, RESOBUILD_OT_surface_move, RESOBUILD_OT_surface_brush_add,
+           RESOBUILD_OT_surface_brush_terrain)
 
 
 def register():

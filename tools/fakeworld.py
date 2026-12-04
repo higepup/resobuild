@@ -1,0 +1,138 @@
+"""In-memory fake Resonite world for sync tests that don't need Resonite.
+
+It implements just the ResoniteLink operations sync uses, so tests check sync's choices, not Resonite itself.
+Importing it replaces sync's Link with FakeLink; the world is the module's WORLD.
+"""
+import itertools
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from resobuild import link as rlink, sync  # noqa: E402
+
+# ------------------------------------------------------------------------------------------ fake world
+MEMBERS = {"URL", "FilterMode", "Uncompressed", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
+           "AlbedoColor", "Smoothness", "Metallic", "AlbedoTexture", "AlphaCutoff", "Mesh", "Materials", "LODs",
+           "Type", "CharacterCollider", "Size", "Offset", "BlendShapeWeights"}
+
+
+class FakeWorld:
+    def __init__(self):
+        self.slots = {"Root": {"id": "Root", "parent": None, "name": "Root", "tag": None, "isActive": True,
+                               "children": [], "components": []}}
+        self.comps = {}
+        self.ids = itertools.count(1)
+        self.fail_next_batch = False
+        self.imports = []  # every import message (header only), in order
+
+    def node(self, sid, depth, comps):
+        s = self.slots[sid]
+        out = {"id": sid, "name": {"value": s["name"]}, "tag": {"value": s["tag"]},
+               "isActive": {"value": s["isActive"]}}
+        for k in ("position", "rotation", "scale"):
+            if k in s:
+                out[k] = {"value": s[k]}
+        if comps:
+            out["components"] = [{"id": c, "componentType": self.comps[c]["type"],
+                                  "members": self.comps[c]["members"]} for c in s["components"]]
+        out["children"] = [self.node(c, depth - 1, comps) for c in s["children"]] if depth != 0 else None
+        return out
+
+    def remove(self, sid):
+        s = self.slots.pop(sid)
+        for c in list(s["children"]):
+            self.remove(c)
+        for c in s["components"]:
+            self.comps.pop(c, None)
+        if s["parent"] in self.slots:
+            self.slots[s["parent"]]["children"].remove(sid)
+
+    def op(self, op):
+        t = op["$type"]
+        if t == "getSlot":
+            if op["slotId"] not in self.slots:
+                return {"success": False, "errorInfo": "no slot"}
+            return {"success": True, "data": self.node(op["slotId"], op["depth"], op["includeComponentData"])}
+        if t == "addSlot":
+            d = op["data"]
+            sid, parent = d.get("id") or f"S{next(self.ids)}", d["parent"]["targetId"]
+            self.slots[sid] = {"id": sid, "parent": parent, "name": d["name"]["value"],
+                               "tag": (d.get("tag") or {}).get("value"), "isActive": d["isActive"]["value"],
+                               "children": [], "components": []}
+            for k in ("position", "rotation", "scale"):
+                if k in d:
+                    self.slots[sid][k] = d[k]["value"]
+            self.slots[parent]["children"].append(sid)
+            return {"success": True, "entityId": sid}
+        if t == "updateSlot":
+            d = op["data"]
+            s = self.slots.get(d["id"])
+            if s is None:
+                return {"success": False, "errorInfo": "no slot"}
+            for k, v in d.items():
+                if k == "parent":
+                    self.slots[s["parent"]]["children"].remove(s["id"])
+                    s["parent"] = v["targetId"]
+                    self.slots[s["parent"]]["children"].append(s["id"])
+                elif k != "id":
+                    s[k] = v["value"]
+            return {"success": True}
+        if t == "removeSlot":
+            if op["slotId"] not in self.slots:
+                return {"success": False, "errorInfo": "no slot"}
+            self.remove(op["slotId"])
+            return {"success": True}
+        if t == "addComponent":
+            d = op["data"]
+            cid = d.get("id") or f"C{next(self.ids)}"
+            self.comps[cid] = {"type": d["componentType"], "members": dict(d.get("members") or {}),
+                               "slot": op["containerSlotId"]}
+            self.slots[op["containerSlotId"]]["components"].append(cid)
+            return {"success": True, "entityId": cid}
+        if t == "updateComponent":
+            self.comps[op["data"]["id"]]["members"].update(op["data"]["members"])
+            return {"success": True}
+        if t == "removeComponent":
+            c = self.comps.pop(op["componentId"])
+            self.slots[c["slot"]]["components"].remove(op["componentId"])
+            return {"success": True}
+        if t == "getComponent":
+            c = self.comps[op["componentId"]]
+            return {"success": True, "data": {"id": op["componentId"], "componentType": c["type"],
+                                              "members": c["members"]}}
+        raise AssertionError(f"fake world: unexpected op {t}")
+
+
+WORLD = FakeWorld()
+
+
+class FakeLink(rlink.Link):
+    def __init__(self, url, timeout=60.0):  # noqa: D401 - no socket
+        self.url = url
+        self._id_prefix = "F_"
+        self._id_counter = next(WORLD.ids) * 100000
+
+    def close(self):
+        pass
+
+    def request(self, msg, payload=None, check=True):
+        if msg["$type"] == "dataModelOperationBatch":
+            if WORLD.fail_next_batch:
+                WORLD.fail_next_batch = False
+                raise rlink.LinkError("simulated connection loss")
+            return {"success": True, "responses": [WORLD.op(o) for o in msg["operations"]]}
+        resp = WORLD.op(msg)
+        if check and not resp.get("success"):
+            raise rlink.LinkError(f"{msg['$type']} failed: {resp.get('errorInfo')}")
+        return resp
+
+    def pipeline(self, items, window=16):
+        WORLD.imports.extend(msg for msg, _ in items)
+        return [{"success": True, "assetURL": f"local://fake/{next(WORLD.ids)}"} for _ in items]
+
+    def component_members(self, type_name):
+        return MEMBERS
+
+
+sync.Link = FakeLink
+URL = "ws://fake"
