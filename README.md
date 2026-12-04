@@ -81,8 +81,9 @@ Per object (sidebar, with the object selected):
 *Rolling Hills*, *Eroded Mountains*, *Island* or *Canyon Lands*. Each preset is a list of **terrain layers** in
 the sidebar, evaluated top to bottom:
 
-- **Shapes:** Noise (fBm), Ridged, Billow, Cells, Island Falloff, Heightmap Image, Offset. Each has height,
-  feature size, detail, domain warp and seed, plus a blend mode (add / max / min / multiply / replace) and opacity.
+- **Shapes:** Noise (fBm), Ridged, Billow, Cells, Island Falloff, Heightmap Image, Offset. Each has a height, a
+  blend mode (add / max / min / multiply / replace) and opacity; the noises also have feature size, domain warp
+  and seed, and all but Cells have detail.
 - **Operators:** Terrace (with wandering strata), Smooth, Clamp, **Hydraulic Erosion** (rain carves channels
   and leaves sediment), **Thermal Erosion** (slopes settle to a talus angle).
 - **Splines:** *Path / River* flattens or carves along a curve object (roads, river beds); *Ridge* raises one.
@@ -91,8 +92,8 @@ the sidebar, evaluated top to bottom:
 Press **Generate** (or turn on *Auto Generate*). Generation writes heights and masks onto the terrain:
 `rb_flow` (where water runs), `rb_deposit` (sediment), `rb_wet` (wetness) and `rb_curv` (curvature). Surface
 layers and scatter layers can use these masks. The terrain is sculptable: generated heights are added on top
-of your sculpting, so regenerating keeps your edits. Terrains bigger than *Tile Size* are generated in
-overlapping tiles, so there's no size limit.
+of your sculpting, so regenerating keeps your edits. Terrains bigger than the generator's tile size (256 m by
+default) are generated in overlapping tiles, so there's no size limit.
 
 The *ResoBuild Terrain* modifier does the final shaping. Adjust it in the modifier panel:
 

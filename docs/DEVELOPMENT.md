@@ -1,61 +1,115 @@
 # Development
 
+How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers the layout, setup and tests.
+
 ## Layout
-- `resobuild/link.py`: minimal ResoniteLink client (WebSocket over a plain socket, JSON + binary payloads). No
-  Blender imports, so it also runs under plain Python.
-- `resobuild/convert.py`: Blender → Resonite data (axes, winding, UVs, mesh buffers, materials, textures, chunk split).
-- `resobuild/sync.py`: incremental sync (see below).
-- `resobuild/terrain.py`: the terrain Geometry Nodes group and placeholder pixel tiles.
-- `resobuild/heightfield.py`: pure-numpy terrain engine (noises, erosion, masks, splines, tiling). No Blender imports.
-- `resobuild/stack.py`: terrain layer stack and presets; writes `rb_*` attributes onto the base grid.
-- `resobuild/surface.py`, `scatter.py`, `water.py`, `assets.py`: surface layers, scatter + Populate, water,
-  procedural assets.
-- `resobuild/viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
-- `resobuild/__init__.py`: add-on UI, properties, operators, auto-sync.
-- `tools/`: headless tests and the dev install scripts. Design notes are in `docs/`.
 
-Axis conversion: Blender (right-handed, Z up) to Resonite (left-handed, Y up): `(x, y, z) → (-x, z, -y)`,
-triangle winding reversed, UVs unchanged.
+- `resobuild/`: the add-on (also the extension package; `blender_manifest.toml` is its manifest).
+  - `link.py`: minimal ResoniteLink client (WebSocket over a plain socket, JSON + binary payloads, batches,
+    pipelined imports). No Blender imports, so it also runs under plain Python.
+  - `convert.py`: Blender → Resonite data (axes, winding, UVs, mesh buffers, materials, textures, chunk split,
+    LOD decimation).
+  - `sync.py`: incremental sync, slot tags, garbage collection, change tracking.
+  - `terrain.py`: the `ResoBuild Terrain` Geometry Nodes group, base grid and placeholder pixel tiles.
+  - `heightfield.py`: pure-numpy terrain engine (noises, erosion, masks, splines, tiling). No Blender imports.
+  - `stack.py`: terrain layer stack and presets; writes `rb_*` attributes onto the base grid.
+  - `surface.py`, `scatter.py`, `water.py`, `assets.py`: surface layers, scatter layers and Populate, water,
+    procedural assets.
+  - `viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
+  - `__init__.py`: add-on registration, properties, operators, sidebar panel, auto-sync.
+- `tools/`: test scripts, `shot_viz.py` (overlay screenshots) and the dev install scripts.
+- `docs/`: this page, [ARCHITECTURE.md](ARCHITECTURE.md) and [WORKFLOW.md](WORKFLOW.md).
 
-## How sync tracks things
-The world holds the sync state in slot tags, so it survives Blender restarts:
-- each object has a hidden ID (saved in the .blend); its slot is tagged `rb:obj:<id>:<config hash>`. A move,
-  rename or hide is a slot update. Components are rebuilt only when the mesh, materials or collider change.
-- chunked objects get child slots tagged `rb:chunk:<i_j>:<hash>`, each with its own mesh, renderer and collider.
-- meshes and textures live under `Assets` tagged by content hash (`rb:mesh:`, `rb:tex:`): imported once, shared,
-  removed when unused. Materials (`rb:mat:<id>:<hash>`) keep their component and are updated in place.
-- slots without an `rb:` tag are never touched. On object slots ResoBuild owns MeshRenderer, MeshCollider and
-  BoxCollider; other components stay, even through Rebuild all.
-- deleting an object in Blender deletes its slot, including anything parented under it in Resonite.
-- change tracking: with the add-on registered, a depsgraph handler records which objects changed since the last
-  sync (geometry, data or properties; pure moves don't count, transforms are compared every sync). An unchanged
-  object is reused without converting its mesh, after checking its settings fingerprint (collider, chunk, LOD,
-  slot materials, scatter mode) and that the world still holds exactly the slot, chunk, LOD and instance tags
-  it sent. Anything else, or Rebuild all, converts it again. Plain scripts without the add-on convert
-  everything.
+Axis conversion, in short: Blender (right-handed, Z up) to Resonite (left-handed, Y up) is
+`(x, y, z) → (-x, z, -y)`, triangle winding reversed, UVs unchanged.
 
-## Tests
-They run headless in Blender. Set `BLENDER` to your Blender executable, or have `blender` on PATH. Tests that
-talk to Resonite need it running with ResoniteLink enabled; pass the URL it shows.
+## Setup
+
+Link the clone into Blender's add-ons folder, then enable **ResoBuild** in *Preferences › Add-ons*:
+
+```powershell
+tools\install_dev.ps1 -BlenderVersion 5.1      # Windows: a junction in %APPDATA%\Blender Foundation\Blender\5.1\scripts\addons
+```
+```sh
+tools/install_dev.sh 5.1                       # Linux / macOS: a symlink in Blender's user scripts/addons folder
+```
+
+Restart Blender (or toggle the add-on) after pulling changes. To build an installable extension zip:
 
 ```sh
-blender -b --factory-startup --python tools/test_incremental.py -- ws://localhost:<port>
-blender -b --factory-startup --python tools/test_terrain.py -- ws://localhost:<port>
-blender -b --factory-startup --python tools/test_terrain.py -- --preview out.png   # no Resonite needed
-blender -b --factory-startup --python tools/spike.py -- --dry-run                  # convert only
+mkdir dist
+blender --command extension build --source-dir resobuild --output-dir dist
 ```
-- `test_incremental.py`: eight sync steps (no-op, move, geometry edit, material edit, lit↔unlit, delete,
-  duplicate, hand-made content, rebuild all), checking the world after each.
-- `test_terrain.py`: chunked terrain sync (first sync, no-op, a local edit re-sends only its chunk, chunking
-  off and on).
-- `test_surface.py`, `test_scatter.py`, `test_stack.py`, `test_heightfield.py`, `test_assets.py`: no Resonite
-  needed (scatter also syncs when given a URL).
-- `test_world.py`: preset terrain + water + Populate, synced, with LOD checks and an optional preview render.
-- `test_scale.py`: a 1 km world end to end with timings (about 11 s generation, 14 s first sync, 0.2 s no-op
-  resync on a typical desktop).
-- `test_viz.py`: layer snapshots, thumbnails, Preview Up To Layer and every overlay channel's values (headless).
-  `blender --factory-startup --python tools/shot_viz.py -- OUT_DIR` opens a window and screenshots the overlay
-  channels and the sidebar (the drawing itself needs a GPU context).
-- `test_changes.py`: change tracking (no-op, move, geometry edit, setting change, a chunk deleted in-world,
-  Rebuild all), ending with a full-conversion sync that must find nothing to change.
-Each prints a final `RESULT PASS` or `RESULT FAIL [...]`. The tests leave their scene in the world.
+
+`python -m resobuild.link ws://localhost:<port>` (from the repo root) checks the connection without Blender: it
+prints the names of the world root's children.
+
+## Tests
+
+The tests are Blender scripts. Each one starts from a factory-fresh empty scene and imports `resobuild` from
+the clone (not the installed add-on). Run them with Blender in background mode:
+
+```sh
+blender -b --factory-startup --python tools/<script>.py -- [arguments]
+```
+
+Use the full path to the Blender executable if `blender` isn't on your PATH.
+
+Tests that talk to Resonite need it running with ResoniteLink enabled; pass the URL it shows in the Session
+dash, e.g. `ws://localhost:<port>`. The port changes between sessions. Those tests sync a collection called
+`World`, so they all write to the `ResoBuild: World` slot and replace whatever the previous test left there.
+They leave their scene in the world to look at.
+
+| Script | Resonite | Window / GPU | What it checks |
+|---|---|---|---|
+| `test_heightfield.py` | no | no | Heightfield engine: determinism per seed, seamless generator tiles, tiled vs untiled erosion, erosion effects, thermal talus limit and mass conservation, operators and masks, a time budget (512² default stack under 5 s). |
+| `test_stack.py` | no | `--preview-dir` renders | Every preset (attributes, relief, under 10 s at 128 m), sculpt preservation, skipping unchanged generation, a road along a curve, seamless tiled generation. |
+| `test_surface.py` | no | `--preview` renders | Default surface layers and their rules (rock on steep faces, sand low, snow high, dirt from `rb_flow`), reordering. |
+| `test_scatter.py` | optional | `--preview` renders | Scatter on the Grass layer only, slope limit, determinism, minimum distance, Merged mode. With a URL: merged and Instances sync, transparent water, no-op resync, reseed. |
+| `test_assets.py` | no | `--preview` renders | Every asset generator: determinism, triangle budgets, base at z = 0, flat shading, 16 px/m UVs, Closest materials, conversion, `RB Assets` collections. |
+| `test_viz.py` | no | no | Layer snapshots, thumbnails, Preview Up To Layer, every overlay channel's values, chunk channel matches sync's chunks, overlay never changes the mesh. |
+| `test_terrain.py` | optional | `--preview` renders | Add Terrain defaults. With a URL: 16 chunks, no-op sends nothing, a local edit re-sends only its chunks, LOD groups and 48 mesh assets, chunking off and on. |
+| `test_world.py` | optional | `--preview` renders | Preset terrain + water + Populate: every layer placed something, under 400k scatter triangles, nothing below the water line. With a URL: sync, no-op resync, terrain chunks with 3 LOD levels, scatter chunks with a cull-only LOD group. |
+| `test_scale.py` | optional | no | A 1 km world end to end with timings: tiled generation (under 60 s), LOD triangle counts, scatter triangles. With a URL: first sync (under 120 s) and no-op resyncs (under 3 s, everything reused). |
+| `test_incremental.py` | **required** | no | Incremental sync without the add-on registered: first sync, no-op, move, geometry edit, material edit in place, unlit → lit flip, delete + duplicate with hand-made content present, Rebuild all keeps hand-added components. |
+| `test_changes.py` | **required** | no | Change tracking with the add-on registered: no-op reuses everything, transform-only change, geometry edit converts only the terrain and its scatter layers, setting change, a chunk deleted in-world is repaired, Rebuild all, and a final full conversion that must find nothing to change. |
+| `spike.py` | optional | no | The original link spike: a terrain, a crate and a parented unlit pillar. Without a URL (or with `--dry-run`) it only converts and prints the data. |
+| `shot_viz.py` | no | **yes** | Not a pass/fail test: opens a Blender window, builds a terrain and screenshots each overlay channel plus the whole window. |
+
+Commands:
+
+```sh
+# no Resonite needed
+blender -b --factory-startup --python tools/test_heightfield.py [-- --preview [DIR]]
+blender -b --factory-startup --python tools/test_stack.py [-- --preview-dir DIR]
+blender -b --factory-startup --python tools/test_surface.py [-- --preview out.png]
+blender -b --factory-startup --python tools/test_scatter.py [-- --preview out.png]
+blender -b --factory-startup --python tools/test_assets.py [-- --preview out.png]
+blender -b --factory-startup --python tools/test_viz.py
+blender -b --factory-startup --python tools/spike.py -- --dry-run
+
+# Resonite optional (pass the URL to sync)
+blender -b --factory-startup --python tools/test_terrain.py -- [ws://localhost:<port>] [--preview out.png]
+blender -b --factory-startup --python tools/test_world.py -- [ws://localhost:<port>] [--preview out.png] [--preset ISLAND] [--size 128]
+blender -b --factory-startup --python tools/test_scale.py -- [ws://localhost:<port>] [--size 1024] [--cell 2] [--sim-cell 1] [--chunk 64] [--populate 0.5]
+blender -b --factory-startup --python tools/test_scatter.py -- ws://localhost:<port>
+blender -b --factory-startup --python tools/spike.py -- ws://localhost:<port>
+
+# Resonite required
+blender -b --factory-startup --python tools/test_incremental.py -- ws://localhost:<port>
+blender -b --factory-startup --python tools/test_changes.py -- ws://localhost:<port>
+
+# needs a window (no -b)
+blender --factory-startup --python tools/shot_viz.py -- OUT_DIR
+```
+
+Notes:
+- `test_heightfield.py` can also be started with plain `python`: it relaunches itself in Blender (the `BLENDER`
+  environment variable, or `blender` on PATH), or runs in the current Python if numpy is there and Blender isn't.
+- `--preview` options render a still with Blender's default render engine, which may need a working GPU even in
+  background mode. Everything else runs headless.
+- The overlay's drawing is only registered when Blender isn't in background mode, so `test_viz.py` checks its
+  data and `shot_viz.py` is the way to see it.
+- Each test prints a final result line: `RESULT PASS` or `RESULT FAIL [...]` (`test_assets.py` writes
+  `RESULT: PASS` / `RESULT: FAIL ...`). Only `test_heightfield.py` also sets a non-zero exit code on failure, so
+  check the result line.
