@@ -19,7 +19,8 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 - **Colliders:** per object, a mesh or box collider. Objects named `*_col` are collision only.
 - **Chunking:** big meshes split into chunks in Resonite, so it can cull them. Edits re-send only the chunks they
   touch.
-- **Terrain generator:** a sculptable terrain with noise height, terraces, flat shading, pixel-consistent UVs on
+- **Terrain generator:** layered noises, hydraulic and thermal erosion, terraces, roads and rivers along curves,
+  presets (plateaus, hills, mountains, island, canyon), tiled generation with no size limit; flat shading, pixel-consistent UVs on
   slopes and cliffs, and rule-based surface layers (grass, dirt, sand, snow, rock by height, slope and masks).
   Every parameter stays live in Blender.
 - **Water:** a chunked pixel-water plane at any level; the beach follows the water line.
@@ -66,20 +67,32 @@ Per object (sidebar, with the object selected):
 
 ### Terrain
 
-**Add Terrain** (sidebar, or *Add › Mesh*) creates a terrain with the *ResoBuild Terrain* modifier. Adjust it
-in the modifier panel:
+**Add Terrain** (sidebar, or *Add › Mesh*) creates a terrain from a **preset**: *Terraced Plateaus*,
+*Rolling Hills*, *Eroded Mountains*, *Island* or *Canyon Lands*. Each preset is a list of **terrain layers** in
+the sidebar, evaluated top to bottom:
 
-| Input | Default | Effect |
-|---|---|---|
-| Height | 20 m | height range of the noise |
-| Noise Scale / Detail / Seed | 0.02 / 2 / 0 | shape of the hills (smaller scale = broader) |
-| Terrace Step | 2 m | snaps heights to tiers; steps taller than the grid cell make rock walls (0 = smooth) |
-| Tile Size | 1 m | metres per texture repeat; pixels per metre = texture width / Tile Size |
-| Cliff Angle | 50° | faces steeper than this use the second material (cliff) |
+- **Shapes:** Noise (fBm), Ridged, Billow, Cells, Island Falloff, Heightmap Image, Offset. Each has height,
+  feature size, detail, domain warp and seed, plus a blend mode (add / max / min / multiply / replace) and opacity.
+- **Operators:** Terrace (with wandering strata), Smooth, Clamp, **Hydraulic Erosion** (rain carves channels
+  and leaves sediment), **Thermal Erosion** (slopes settle to a talus angle).
+- **Splines:** *Path / River* flattens or carves along a curve object (roads, river beds); *Ridge* raises one.
+- **Masks:** limit any layer to a height band, a slope band or patchy noise.
 
-Sculpt the terrain mesh freely: the modifier runs after your sculpting, so heights, terraces, UVs and
-materials follow it. Replace the generated placeholder tiles on the *Terrain Ground* / *Terrain Cliff* materials
-with your own pixel art, and keep the image nodes on *Closest*.
+Press **Generate** (or turn on *Auto Generate*). Generation writes heights and masks onto the terrain:
+`rb_flow` (where water runs), `rb_deposit` (sediment), `rb_wet` (wetness) and `rb_curv` (curvature). Surface
+layers and scatter layers can use these masks. The terrain is sculptable: generated heights are added on top
+of your sculpting, so regenerating keeps your edits. Terrains bigger than *Tile Size* are generated in
+overlapping tiles, so there's no size limit.
+
+The *ResoBuild Terrain* modifier does the final shaping. Adjust it in the modifier panel:
+
+| Input | Effect |
+|---|---|
+| Terrace Step | snaps heights to tiers; steps taller than the grid cell make rock walls (0 = smooth) |
+| Tile Size | metres per texture repeat; pixels per metre = texture width / Tile Size |
+| Height / Noise Scale / Detail / Seed | extra modifier noise (presets set Height to 0) |
+
+UVs are projected per face, so pixels stay one size on slopes and walls.
 
 ### Surface layers
 

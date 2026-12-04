@@ -80,14 +80,21 @@ if bpy is not None:
         height: FloatProperty(name="Height", default=20.0, min=0.0, unit="LENGTH")
         terrace: FloatProperty(name="Terrace Step", default=2.0, min=0.0, unit="LENGTH", description="0: smooth")
         seed: FloatProperty(name="Seed", default=0.0)
+        preset: EnumProperty(name="Preset", default="PLATEAUS", items=[
+            ("PLATEAUS", "Terraced Plateaus", ""), ("ROLLING", "Rolling Hills", ""),
+            ("MOUNTAINS", "Eroded Mountains", ""), ("ISLAND", "Island", ""), ("CANYON", "Canyon Lands", ""),
+            ("NONE", "Modifier noise only", "No layer stack; the modifier's own noise shapes the terrain")])
 
         def execute(self, context):
-            from . import surface, terrain
+            from . import stack, surface, terrain
             if context.mode != "OBJECT":
                 bpy.ops.object.mode_set(mode="OBJECT")
             obj = terrain.add_terrain(context, self.size, self.cell, self.chunk, self.px, self.height, self.terrace,
                                       self.seed, self.tile)
             surface.add_default_layers(obj, self.px)
+            if self.preset != "NONE":
+                obj.reso_stack.seed = int(self.seed)
+                stack.apply_preset(obj, self.preset)
             obj.location = context.scene.cursor.location
             for o in context.selected_objects:
                 o.select_set(False)
@@ -169,6 +176,8 @@ if bpy is not None:
                     row.prop(mat, "reso_cutout")
                     row.prop(mat, "reso_alpha")
             if obj and obj.type == "MESH" and (obj.reso_surface.layers or obj.modifiers.get("ResoBuild Terrain")):
+                from . import stack
+                stack.draw(layout, obj)
                 from . import surface
                 surface.draw(layout, obj)
                 row = layout.row(align=True)
@@ -211,7 +220,8 @@ if bpy is not None:
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
-        from . import scatter, surface, water
+        from . import scatter, stack, surface, water
+        stack.register()
         surface.register()
         scatter.register()
         water.register()
@@ -228,10 +238,11 @@ if bpy is not None:
             bpy.app.timers.unregister(_auto_tick)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
-        from . import scatter, surface, water
+        from . import scatter, stack, surface, water
         water.unregister()
         scatter.unregister()
         surface.unregister()
+        stack.unregister()
         for owner, name in reversed(_props):
             delattr(owner, name)
         _props.clear()

@@ -29,7 +29,7 @@ def check(label, cond, detail=""):
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 resobuild.register()
-bpy.ops.resobuild.add_terrain(size=96, height=24)
+bpy.ops.resobuild.add_terrain(size=96, height=24, preset="NONE")  # modifier noise only: tests the rules alone
 terrain = bpy.context.active_object
 
 # source collection: two cone trees (excluded from rendering as originals)
