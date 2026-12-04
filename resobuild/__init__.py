@@ -167,6 +167,10 @@ if bpy is not None:
                 box.label(text=obj.name, icon="OBJECT_DATA")
                 box.prop(obj, "reso_collider")
                 box.prop(obj, "reso_chunk")
+                if obj.reso_chunk > 0:
+                    r = box.row(align=True)
+                    r.prop(obj, "reso_lod")
+                    r.prop(obj, "reso_lod_cull")
                 box.operator("resobuild.pixel_setup", icon="TEXTURE")
                 mat = obj.active_material
                 if mat:
@@ -216,6 +220,10 @@ if bpy is not None:
         _prop(T.Object, "reso_chunk", FloatProperty(name="Chunk Size", default=0.0, min=0.0, unit="LENGTH",
               description="Split this mesh into chunks of this size in Resonite (0: one mesh). Edits then "
                           "re-send only the chunks they touch, and Resonite can cull chunks out of view"))
+        _prop(T.Object, "reso_lod", IntProperty(name="LOD Levels", default=0, min=0, max=2,
+              description="Coarser copies of each chunk for distance (needs Chunk Size): 1 = chunk/8 grid, 2 = also chunk/4"))
+        _prop(T.Object, "reso_lod_cull", FloatProperty(name="Cull Below", default=0.0, min=0.0, max=1.0,
+              subtype="FACTOR", description="Hide chunks smaller than this fraction of the screen height (0: never)"))
         _prop(T.Object, "reso_uid", StringProperty(name="ResoBuild ID", options={"HIDDEN"},
               description="Links this object to its slot in Resonite"))
         _prop(T.Material, "reso_uid", StringProperty(name="ResoBuild ID", options={"HIDDEN"}))

@@ -69,6 +69,30 @@ if url:
     print("no-op sync:", st)
     check("no-op resync sends nothing", not st.get("chunks sent") and not st.get("meshes imported"), st)
 
+    from resobuild.link import Link
+    with Link(url) as link:
+        root = next(c for c in link.get_slot("Root", depth=1)["children"]
+                    if (c.get("name") or {}).get("value") == "ResoBuild: World")
+        tree = link.get_slot(root["id"], depth=-1, components=True)
+    objs = {(c.get("name") or {}).get("value"): c for c in tree["children"]
+            if ((c.get("tag") or {}).get("value") or "").startswith("rb:obj:")}
+
+    def lod_info(obj_slot):
+        out = []
+        for ch in obj_slot.get("children") or []:
+            if not ((ch.get("tag") or {}).get("value") or "").startswith("rb:chunk:"):
+                continue
+            lg = next((c for c in ch.get("components") or [] if c["componentType"].endswith("LODGroup")), None)
+            n = len(lg["members"]["LODs"]["elements"]) if lg else 0
+            kids = sum(1 for c in ch.get("children") or [] if ((c.get("tag") or {}).get("value") or "").startswith("rb:lod:"))
+            out.append((n, kids))
+        return out
+
+    tl = lod_info(objs[terrain.name])
+    check("terrain chunks have 3 LOD levels and 2 LOD child slots", tl and all(x == (3, 2) for x in tl), tl[:5])
+    fl = lod_info(objs[f"{terrain.name} Forest"])
+    check("scatter chunks have a cull-only LOD group", fl and all(x == (1, 0) for x in fl), fl[:5])
+
 if preview:
     scene = bpy.context.scene
     cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
