@@ -10,6 +10,7 @@ The object gets a chunk size, so ResoBuild splits it into chunks when it syncs.
 from __future__ import annotations
 
 import math
+import zlib
 
 import bpy
 import numpy as np
@@ -186,7 +187,7 @@ def _tile_image(name, size, palette, pattern):
     img = bpy.data.images.get(name)
     if img is None:
         img = bpy.data.images.new(name, size, size, alpha=True)
-    rng = np.random.default_rng(abs(hash(name)) % 2**32)
+    rng = np.random.default_rng(zlib.crc32(name.encode()))  # stable across sessions (hash() is salted)
     yy, xx = np.mgrid[0:size, 0:size]
     idx = pattern(xx, yy, rng)
     pal = np.array(palette, np.float32)
