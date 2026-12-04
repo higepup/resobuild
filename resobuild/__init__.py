@@ -111,6 +111,8 @@ if bpy is not None:
 
     @persistent
     def _on_depsgraph(scene, depsgraph):
+        from . import sync as _sync
+        _sync.note_updates(depsgraph)  # change tracking for every sync, auto or manual
         if _auto["busy"] or not getattr(scene, "reso_auto", False):
             return
         if not any(isinstance(u.id, _RELEVANT) for u in depsgraph.updates):
@@ -241,9 +243,13 @@ if bpy is not None:
         for c in _classes:
             bpy.utils.register_class(c)
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
+        from . import sync as _sync
+        _sync.set_tracking(True)
         T.VIEW3D_MT_mesh_add.append(_menu_add)
 
     def unregister():
+        from . import sync as _sync
+        _sync.set_tracking(False)
         bpy.types.VIEW3D_MT_mesh_add.remove(_menu_add)
         if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
             bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)

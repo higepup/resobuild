@@ -7,8 +7,9 @@ running Resonite session over [ResoniteLink](https://github.com/Yellow-Dog-Man/R
 
 - **Live sync:** one button sends a Blender collection into your open Resonite world: meshes (with modifiers
   applied), transforms, parenting, visibility, materials, textures and colliders.
-- **Incremental:** later syncs send only what changed. Moving an object is a single update, and an edited mesh or
-  texture is re-imported once. Deleted objects are removed. Optional **auto-sync** while you edit.
+- **Incremental:** later syncs send only what changed, and skip re-reading objects you haven't touched, so a
+  resync of an unchanged 1 km world takes a fraction of a second. Moving an object is a single update, and an
+  edited mesh or texture is re-imported once. Deleted objects are removed. Optional **auto-sync** while you edit.
 - **Safe with in-world edits:** slots and components you add by hand in Resonite (grabbables, lights, ProtoFlux)
   are left alone, even through a full rebuild.
 - **Pixel-art friendly:** textures set to *Closest* in Blender arrive Point-filtered and uncompressed. Flat

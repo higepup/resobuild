@@ -26,6 +26,12 @@ The world holds the sync state in slot tags, so it survives Blender restarts:
 - slots without an `rb:` tag are never touched. On object slots ResoBuild owns MeshRenderer, MeshCollider and
   BoxCollider; other components stay, even through Rebuild all.
 - deleting an object in Blender deletes its slot, including anything parented under it in Resonite.
+- change tracking: with the add-on registered, a depsgraph handler records which objects changed since the last
+  sync (geometry, data or properties; pure moves don't count, transforms are compared every sync). An unchanged
+  object is reused without converting its mesh, after checking its settings fingerprint (collider, chunk, LOD,
+  slot materials, scatter mode) and that the world still holds exactly the slot, chunk, LOD and instance tags
+  it sent. Anything else, or Rebuild all, converts it again. Plain scripts without the add-on convert
+  everything.
 
 ## Tests
 They run headless in Blender. Set `BLENDER` to your Blender executable, or have `blender` on PATH. Tests that
@@ -44,6 +50,8 @@ blender -b --factory-startup --python tools/spike.py -- --dry-run               
 - `test_surface.py`, `test_scatter.py`, `test_stack.py`, `test_heightfield.py`, `test_assets.py`: no Resonite
   needed (scatter also syncs when given a URL).
 - `test_world.py`: preset terrain + water + Populate, synced, with LOD checks and an optional preview render.
-- `test_scale.py`: a 1 km world end to end with timings (about 11 s generation, 19 s first sync, 8 s no-op
+- `test_scale.py`: a 1 km world end to end with timings (about 11 s generation, 14 s first sync, 0.2 s no-op
   resync on a typical desktop).
+- `test_changes.py`: change tracking (no-op, move, geometry edit, setting change, a chunk deleted in-world,
+  Rebuild all), ending with a full-conversion sync that must find nothing to change.
 Each prints a final `RESULT PASS` or `RESULT FAIL [...]`. The tests leave their scene in the world.
