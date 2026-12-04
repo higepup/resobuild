@@ -1,0 +1,20 @@
+schema_version = "1.0.0"
+
+id = "resobuild"
+version = "0.3.0"
+name = "ResoBuild"
+tagline = "Build low-poly pixel-art worlds and sync them live into Resonite"
+maintainer = "higepup"
+type = "add-on"
+website = "https://github.com/higepup/resonite-world-making"
+tags = ["Import-Export", "Mesh", "Game Engine"]
+
+blender_version_min = "4.2.0"
+license = ["SPDX:MIT"]
+
+[permissions]
+network = "Sends the scene to Resonite via ResoniteLink"
+files = "Writes temporary PNGs for textures"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", ".*"]
