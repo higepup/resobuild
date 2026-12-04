@@ -79,6 +79,11 @@ def node_group():
     h = math_node("MULTIPLY", math_node("SUBTRACT", noise.outputs["Fac"], 0.5, -600, 300), gi.outputs["Height"],
                   -450, 300)
     h = math_node("MULTIPLY", h, 2.0, -300, 300)  # noise Fac spans roughly 0.25..0.75
+    # heights from the terrain layer stack (resobuild.stack), stored on the base grid; 0 when absent
+    stack_h = N.new("GeometryNodeInputNamedAttribute")
+    stack_h.data_type, stack_h.location = "FLOAT", (-450, 450)
+    stack_h.inputs["Name"].default_value = "rb_height"
+    h = math_node("ADD", h, stack_h.outputs["Attribute"], -225, 400)
     offset = N.new("ShaderNodeCombineXYZ")
     offset.location = (-150, 300)
     L.new(h, offset.inputs["Z"])

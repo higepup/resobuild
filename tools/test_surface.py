@@ -42,7 +42,7 @@ def faces(obj):
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
 resobuild.register()
-bpy.ops.resobuild.add_terrain(size=96, height=24)
+bpy.ops.resobuild.add_terrain(size=96, height=24, preset="NONE")  # modifier noise only: tests the rules alone
 t = bpy.context.active_object
 names = [ly.name for ly in t.reso_surface.layers]
 check("default layers", names == ["Grass", "Dirt", "Sand", "Snow", "Rock"], names)
