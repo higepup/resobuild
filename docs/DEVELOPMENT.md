@@ -6,6 +6,10 @@
 - `resobuild/convert.py`: Blender → Resonite data (axes, winding, UVs, mesh buffers, materials, textures, chunk split).
 - `resobuild/sync.py`: incremental sync (see below).
 - `resobuild/terrain.py`: the terrain Geometry Nodes group and placeholder pixel tiles.
+- `resobuild/heightfield.py`: pure-numpy terrain engine (noises, erosion, masks, splines, tiling). No Blender imports.
+- `resobuild/stack.py`: terrain layer stack and presets; writes `rb_*` attributes onto the base grid.
+- `resobuild/surface.py`, `scatter.py`, `water.py`, `assets.py`: surface layers, scatter + Populate, water,
+  procedural assets.
 - `resobuild/__init__.py`: add-on UI, properties, operators, auto-sync.
 - `tools/`: headless tests and the dev install scripts. Design notes are in `docs/`.
 
