@@ -65,7 +65,7 @@ A pure-Python WebSocket client is vendored into the add-on.
 - Component member names are checked against what Resonite reports at runtime; unknown ones are skipped and
   reported, so a Resonite update that renames a field degrades gracefully.
 
-## Next: procedural environment framework
+## Procedural environment framework (done)
 
 - **Heightfield engine** (`resobuild/heightfield.py`, pure numpy): world-coordinate noises (fBm, ridged, billow,
   Worley, domain warp), blend/remap/terrace, thermal and grid-based hydraulic erosion, masks (slope, curvature,
@@ -78,3 +78,7 @@ A pure-Python WebSocket client is vendored into the add-on.
   asset generators; synced merged per chunk or as instances sharing one mesh asset.
 - **Sync batching**: client-assigned IDs + `dataModelOperationBatch`.
 - **Scaling**: tiled generation, per-chunk LODs, coarse collision meshes.
+
+Open: a no-op resync still re-converts every object to find that nothing changed (about 8 s for a 1 km world
+with dense scatter, 0.4 s at 128 m). Tracking which objects changed since the last sync would skip that work.
+Generation re-runs every tile on a layer change; caching per tile only pays off for local layers (splines).
