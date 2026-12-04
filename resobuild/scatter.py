@@ -276,6 +276,66 @@ def add_scatter(context, terrain, collection, name=None, **settings):
     return obj
 
 
+# ------------------------------------------------------------------------------------------- populate
+# A starter ecosystem: (layer name, asset kind, on surface layers, settings). Everything is merged per chunk,
+# which is what keeps thousands of plants cheap in Resonite.
+ECOSYSTEM = [
+    ("Forest", "pine", ("Grass",), dict(density=0.03, min_distance=4.0, slope_max=math.radians(28), cluster=0.75,
+                                        cluster_scale=40.0, scale_min=0.8, scale_max=1.3, sink=0.15)),
+    ("Groves", "round_tree", ("Grass",), dict(density=0.012, min_distance=5.0, slope_max=math.radians(22),
+                                              cluster=0.6, cluster_scale=30.0, scale_min=0.85, scale_max=1.2,
+                                              sink=0.1)),
+    ("Bushes", "bush", ("Grass", "Dirt"), dict(density=0.04, min_distance=1.8, slope_max=math.radians(32),
+                                               cluster=0.5, cluster_scale=15.0, align=0.3, sink=0.1)),
+    ("Rocks", "rock", ("Grass", "Dirt", "Rock", "Sand"), dict(density=0.015, min_distance=2.5,
+                                                               slope_max=math.radians(55), cluster=0.4,
+                                                               scale_min=0.5, scale_max=1.6, align=1.0, sink=0.25)),
+    ("Grass Tufts", "grass_tuft", ("Grass",), dict(density=0.25, min_distance=0.7, slope_max=math.radians(30),
+                                                   cluster=0.5, cluster_scale=8.0, scale_min=0.8, scale_max=1.4,
+                                                   align=1.0)),
+]
+
+
+def populate(context, terrain, seed=0, density=1.0):
+    """Generate the built-in assets and add one scatter layer per ECOSYSTEM entry to `terrain`."""
+    from . import assets
+    names = [ly.name for ly in terrain.reso_surface.layers] if hasattr(terrain, "reso_surface") else []
+    made = []
+    for k, (label, kind, on, settings) in enumerate(ECOSYSTEM):
+        col = assets.generate_assets(kind, variants=4, seed=seed)
+        mask = [n in on for n in names] + [False] * (16 - len(names)) if names else [True] * 16
+        params = dict(settings, seed=seed * 101 + k * 7, on_layers=mask)
+        params["density"] = settings["density"] * density
+        water_level = terrain.get("reso_water_level")
+        if water_level is not None:  # nothing grows underwater
+            params.update(use_height=True, height_min=float(water_level) + 0.2)
+        name = f"{terrain.name} {label}"
+        old = bpy.data.objects.get(name)
+        if old is not None:
+            bpy.data.objects.remove(old)
+        made.append(add_scatter(context, terrain, col, name=name, **params))
+    return made
+
+
+class RESOBUILD_OT_populate(bpy.types.Operator):
+    bl_idname = "resobuild.populate"
+    bl_label = "Populate"
+    bl_description = ("Generate low-poly trees, bushes, rocks and grass and scatter them over the active terrain "
+                      "(replaces an earlier Populate)")
+    bl_options = {"REGISTER", "UNDO"}
+    seed: IntProperty(name="Seed", default=0)
+    density: FloatProperty(name="Density", default=1.0, min=0.0, max=10.0)
+
+    @classmethod
+    def poll(cls, context):
+        return context.active_object is not None and context.active_object.type == "MESH"
+
+    def execute(self, context):
+        made = populate(context, context.active_object, self.seed, self.density)
+        self.report({"INFO"}, f"Added {len(made)} scatter layers")
+        return {"FINISHED"}
+
+
 # ------------------------------------------------------------------------------------------- UI
 class RESOBUILD_OT_add_scatter(bpy.types.Operator):
     bl_idname = "resobuild.add_scatter"
@@ -340,7 +400,7 @@ def draw(layout, obj):
     col.prop(s, "sink")
 
 
-classes = (ScatterSettings, RESOBUILD_OT_add_scatter)
+classes = (ScatterSettings, RESOBUILD_OT_add_scatter, RESOBUILD_OT_populate)
 
 
 def register():
