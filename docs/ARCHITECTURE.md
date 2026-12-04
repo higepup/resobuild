@@ -1,83 +1,379 @@
-# Architecture: Blender → Resonite world builder
+# Architecture
 
-Status: milestones 1-3 work end to end (live sync, incremental sync and auto-sync, terrain generator with
-chunked sync), checked in-world. A `.resonitepackage` writer for offline export is a possible later milestone
-(low priority).
+ResoBuild is a Blender add-on (version 0.3.0, Blender 4.2+) that builds low-poly, pixel-textured worlds in
+Blender and syncs them live into a running Resonite session over
+[ResoniteLink](https://github.com/Yellow-Dog-Man/ResoniteLink), a WebSocket JSON protocol. Everything runs inside
+Blender's Python; there is no separate process.
 
-## Key findings that shape this
-
-- **ResoniteLink can import meshes directly.** `importMeshRawData` takes positions, normals, tangents, vertex colours,
-  UVs and submeshes as a binary payload; `importMeshJSON` does the same for small meshes. The official Resonite
-  Unity SDK uses the same link to live-build scenes. So no GLB drag-and-drop is needed: Blender can push geometry
-  straight into a running world. ([ResoniteLink](https://github.com/Yellow-Dog-Man/ResoniteLink),
-  [Unity SDK](https://github.com/Yellow-Dog-Man/Resonite.UnitySDK))
-- **Generating `.resonitepackage` files ourselves is a bad idea.** The format is a ZIP of Resonite's *internal*
-  records and data trees. The wiki lists third-party export as a non-goal, says the internals "are subject to change
-  at any moment", and recommends ResoniteLink instead. ([ResonitePackage](https://wiki.resonite.com/ResonitePackage))
-  → **Get packages by building live with the link, then exporting in-game** (Files tab, green + while holding the
-  root slot). That's one click, and the package is always valid.
-- ResoniteLink has no save/export message, and slot IDs change after a world reload. So the sync tool must find its
-  slots by a **stable tag** (e.g. a `Comment`/tag component holding a Blender object ID), not by stored IDs.
-
-## Architecture
+## Overview and data flow
 
 ```
-┌──────────────────── Blender add-on "ResoBuild" (Python) ────────────────────┐
-│ Authoring tools                         Sync                                 │
-│  • Pixel terrain generator (Geo Nodes:   • Walk a "World" collection         │
-│    grid, noise/heightmap, terracing,     • Per object: mesh → raw buffers,   │
-│    chunking, flat shading)                 material → Resonite material spec │
-│  • Texel-density UV tools (top-down,     • Per-object hash → only send what  │
-│    cube projection snapped to px grid)     changed                           │
-│  • Pixel paint setup (Closest, constant  • Custom props: collider type,      │
-│    brush, palette from .gpl/.hex)          material preset, grabbable, etc.  │
-│  • Atlas / palette manager               • "Sync" button + optional auto-sync│
-└───────────────────────────────┬─────────────────────────────────────────────┘
-                                │ ResoniteLink WebSocket (JSON + binary)
-                                ▼
-                    Resonite (running world)
-       root slot "ResoBuild:<world>" ── one child slot per Blender object
-       StaticMesh + MeshRenderer, shared materials, StaticTexture2D (Point,
-       uncompressed), MeshCollider/BoxCollider, tag component with Blender ID
-                                │
-                                ▼  (manual, in-game, when happy)
-                    Save world / export .resonitepackage
+Blender scene                                     Resonite (running world)
+─────────────                                     ────────────────────────
+terrain object ── layer stack ── heightfield ─┐
+  (base grid + rb_* attributes)               │
+  ├ ResoBuild Terrain modifier (GN)           │   Root
+  └ ResoBuild Surface modifier (GN)           │   └ ResoBuild: <collection>    rb:root
+scatter objects (GN), water, props ───────────┤      ├ Assets                  rb:assets
+                                              │      │  ├ Textures / Materials / Meshes
+            sync.py: one Syncer per Sync      │      └ <object> slots          rb:obj, rb:chunk, ...
+  evaluate mesh (modifiers applied)           │
+  → convert.py (axes, buffers, materials)     │
+  → link.py (WebSocket, batches, imports) ────┴──►  slots, components, assets
 ```
 
-The add-on talks to ResoniteLink directly from Blender's Python, so there's no separate process to run.
-A pure-Python WebSocket client is vendored into the add-on.
+1. **Authoring.** A terrain is a flat base grid (which you may sculpt) plus point attributes written by the
+   terrain layer stack. Geometry Nodes modifiers turn that into the final shape, UVs and per-face materials.
+   Scatter layers and water are separate objects.
+2. **Conversion.** On Sync, each object in the chosen collection is evaluated (modifiers applied), converted to
+   Resonite's axes and packed as raw mesh buffers. Materials become Resonite material specs, images become PNG
+   files.
+3. **Transport.** Slot and component operations go out in `dataModelOperationBatch` messages; mesh and texture
+   imports are pipelined.
+4. **Result.** A slot tree under `ResoBuild: <collection>` at the world root. The sync state lives in slot tags,
+   so it survives Blender restarts.
 
-## Milestones
+## Module map
 
-1. **Link spike:** a Blender script sends one cube via `importMeshRawData`, creates a slot with a mesh renderer and
-   Point-filtered texture. Proves the protocol end to end.
-2. **Sync core:** collection → slot tree, transforms (Blender Z-up → Resonite Y-up), shared materials,
-   change detection, deleting slots for deleted objects.
-3. **Terrain generator:** Geometry Nodes asset plus panel: size, resolution, height source, terrace steps, chunk size,
-   auto collision mesh.
-4. **Pixel texturing tools:** texel-density UVs, paint setup, palette, re-pushing only the edited texture.
-5. **Resonite extras:** collider presets, spawn point, lights/skybox, grabbable props, maybe simple ProtoFlux.
+All modules are in `resobuild/`.
 
-## Decisions
+**`link`**: minimal synchronous ResoniteLink client. RFC 6455 WebSocket over a plain socket (`ws://` only),
+JSON text frames, binary payload frames for imports. Request/response matching by `messageId`. Helpers for
+ResoniteLink member value shapes (`f`, `b`, `ref`, `enum`, `colorx`, ...), client-assigned IDs, `batch()`
+(`dataModelOperationBatch`, 1000 operations per message), `pipeline()` (up to 16 imports in flight) and an `Ops`
+queue. No Blender imports; `python -m resobuild.link ws://localhost:PORT` lists the world root's children.
 
-- Blender talks to ResoniteLink directly from Python (`resobuild/link.py`, a small vendored WebSocket client):
-  one button, live updates, no extra process.
-- Component member names are checked against what Resonite reports at runtime; unknown ones are skipped and
-  reported, so a Resonite update that renames a field degrades gracefully.
+**`convert`**: Blender to Resonite data. Coordinate change, evaluated mesh to per-vertex arrays (vertices split
+where corner normal, UV or colour differ), `importMeshRawData` packing, chunk split, LOD decimation, material
+info (Principled / Emission / Background, first upstream Image Texture, Unlit / Cutout / Transparent flags) and
+image to PNG file.
 
-## Procedural environment framework (done)
+**`sync`**: incremental sync. Reads the existing ResoBuild slot tree, decides per object what to create, update,
+rebuild or remove, imports assets, garbage-collects, and keeps the in-memory change-tracking cache. See
+[The sync model](#the-sync-model).
 
-- **Heightfield engine** (`resobuild/heightfield.py`, pure numpy): world-coordinate noises (fBm, ridged, billow,
-  Worley, domain warp), blend/remap/terrace, thermal and grid-based hydraulic erosion, masks (slope, curvature,
-  flow, wetness, deposition), spline carving, tiled evaluation with overlap aprons (no world-size cap).
-- **Layer stack** on the terrain object: ordered height layers evaluated to point attributes (`rb_height`,
-  `rb_flow`, ...) on a sculptable base grid; regenerating never destroys sculpting.
-- **Surface layers**: rule-based materials (height, slope, masks, noise) compiled into Geometry Nodes.
-- **Water**: sea plane, river strips from carved splines.
-- **Scatter**: per-layer objects (Poisson distribution, mask rules) from user collections or built-in low-poly
-  asset generators; synced merged per chunk or as instances sharing one mesh asset.
-- **Sync batching**: client-assigned IDs + `dataModelOperationBatch`.
-- **Scaling**: tiled generation, per-chunk LODs, coarse collision meshes.
+**`terrain`**: the shared `ResoBuild Terrain` Geometry Nodes group (adds modifier noise and `rb_height`, terrace
+snap, flat shading, per-face UVs, ground/cliff material index), the base grid mesh, seeded placeholder pixel
+tiles and materials, and `add_terrain()`, which sets the terrain's sync defaults (chunk size, 2 LOD levels, mesh
+collider).
 
-Change tracking skips unchanged objects on resync (1 km world: 8 s -> 0.2 s).
-Generation re-runs every tile on a layer change; caching per tile only pays off for local layers (splines).
+**`heightfield`**: pure-numpy terrain engine, no `bpy`. A `Field` is a grid of heights over a world-space
+rectangle. Generators (fBm, ridged, billow, Worley, domain warp, radial / linear gradients, image) sample world
+coordinates, so the same seed gives the same terrain wherever a field sits. Operators: blend, remap, clamp,
+smooth, terrace, thermal erosion, grid-based hydraulic erosion, path carving, ridges. Masks: slope, curvature,
+flow accumulation, wetness, noise, distance to a polyline. `run_tiled()` evaluates a recipe tile by tile with
+overlap aprons and feathered blending.
+
+**`stack`**: the terrain layer stack (`obj.reso_stack`): 14 layer types, blend modes, masks, the five presets,
+generation (writes `rb_*` attributes onto the base grid), change detection by parameter hash, and its UI.
+
+**`surface`**: surface layers (`obj.reso_surface`): an ordered list of materials with height, slope and
+attribute-mask rules plus noise breakup, compiled into a per-object `ResoBuild Surface: <object>` node group.
+Default layers Grass, Dirt, Sand, Snow, Rock with seeded placeholder tiles.
+
+**`scatter`**: scatter layers (`obj.reso_scatter`): a separate object whose `ResoBuild Scatter: <object>` node
+group reads a terrain through Object Info and instances a collection on Poisson-disc points, filtered by surface
+layer, height, slope and an attribute mask. *Merged* mode realizes the instances; *Instances* mode keeps them.
+Also **Populate**, a five-layer starter ecosystem.
+
+**`water`**: a flat, chunked, alpha-blended pixel-water plane over a terrain's footprint. Records the water level
+on the terrain (`reso_water_level`, used by Populate) and moves the terrain's Sand layer to the water line.
+
+**`assets`**: seeded procedural low-poly assets (pine, round tree, bush, rock, grass tuft, stump) with flat
+shading, 16 px/m per-face UVs and generated 32 px palette tiles, into `RB Assets/<Kind>` collections that are
+excluded from the view layer.
+
+**`viz`**: visualisation. Per-layer snapshots from each Generate, thumbnails, and the GPU terrain overlay with a
+colour-bar legend. See [Visualisation](#visualisation).
+
+**`__init__`**: add-on registration, scene/object/material properties, the Sync / Rebuild all / Pixel-sharp
+textures / Add Terrain operators, the sidebar panel, and the depsgraph handler that feeds change tracking,
+the overlay and auto-sync.
+
+## Coordinate conventions
+
+| | Blender | Resonite |
+|---|---|---|
+| Handedness, up axis | right-handed, Z up | left-handed, Y up (like Unity) |
+| Point `(x, y, z)` | | `(-x, z, -y)` |
+| Transforms | 4x4 matrix | `C @ M @ C⁻¹`, decomposed to position, rotation `(x, y, z, w)`, scale |
+| Triangle winding | | reversed (the axis change is a mirror) |
+| UVs | V = 0 at the bottom | unchanged |
+| Ground plane for chunks | object X/Y | Resonite X/Z |
+
+Checked in-world with an asymmetric test texture and single-sided faces. Positions and normals are converted
+with the same mapping. Vertex colours are sent as sRGB floats, material colours are converted from linear to
+sRGB, and tangents are not sent. Each object's transform is sent relative to its parent's slot; meshes stay in
+object space, so chunk sizes are in object units.
+
+## The sync model
+
+### Slot tags
+
+The world is the source of truth. Every slot ResoBuild owns carries a tag:
+
+| Tag | Slot | Components |
+|---|---|---|
+| `rb:root` | `ResoBuild: <collection>` at the world root | |
+| `rb:assets`, `rb:textures`, `rb:materials`, `rb:meshes` | `Assets` and its three folders | |
+| `rb:tex:<file hash>:<P\|B>` | one per texture (P = Point, B = Bilinear) | `StaticTexture2D` |
+| `rb:mat:<material uid>:<hash>` | one per Blender material | `PBS_Metallic` or `UnlitMaterial` |
+| `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
+| `rb:obj:<object uid>:<config hash>` | one per Blender object, nested by parenting | `MeshRenderer`, `MeshCollider` or `BoxCollider` |
+| `rb:chunk:<i_j>:<hash>` | child of a chunked object, one per chunk | `MeshRenderer`, `MeshCollider`, `LODGroup` |
+| `rb:lod:<n>` | child of a chunk, LOD level 1 or 2 | `MeshRenderer` |
+| `rb:inst:<n>:<hash>` | child of a scatter object in Instances mode | `MeshRenderer`, collider |
+
+- **Object and material uids** are 12 hex characters stored on the Blender data block (`reso_uid`, saved in the
+  .blend). Duplicates copy the property, so when two blocks share a uid the one with the shortest name keeps it
+  and the others get new ones.
+- **The hash in a tag** says what the slot was built from. For objects it covers the mesh hash, the materials,
+  collision-only, collider kind, box size and chunk size. A changed hash means rebuild the components; anything
+  else (move, rename, hide, reparent) is a slot update.
+- On each sync the whole subtree under `rb:root` is read once and indexed by tag.
+
+### Content addressing and garbage collection
+
+- **Meshes** are tagged with the first 16 hex characters of a SHA-256 over the import header and payload.
+  **Textures** with a SHA-256 of the PNG file plus the filter mode. Identical meshes and textures are imported
+  once and shared; a reverted edit reuses the old asset.
+- **Materials** are addressed by uid, not content: a colour or texture change updates the existing component in
+  place. A lit/unlit flip changes the component type, so the material slot is replaced and every object using it
+  gets its renderers rebuilt.
+- **Garbage collection** at the end of each sync removes object slots whose uid is no longer in the collection
+  (with everything under them), and texture, mesh and material slots nothing used this sync.
+
+### Batching
+
+- New slots and components get **client-assigned IDs** (`RB<uniqueSessionId>_<random>_<counter>`), so later
+  operations in the same batch can reference them (a renderer pointing at a mesh created a moment earlier).
+- Each phase queues its operations and sends them as `dataModelOperationBatch` messages of up to 1000
+  operations: load; materials and textures; one batched read of the current components on slots that need
+  rebuilding; then the object, chunk and instance slot changes together with their new components; then garbage
+  collection. Round trips stay roughly constant as the world grows.
+- **Asset imports** (`importMeshRawData`, `importTexture2DFile`) can't go in a batch. They are pipelined (up to
+  16 in flight) and their URLs are filled into the queued `StaticMesh` / `StaticTexture2D` members before the
+  batch is sent.
+- Per-operation failures in a batch raise one error naming every failed operation (removing a slot that went
+  with its parent is allowed to fail).
+- `MeshRenderer.Materials` is sent in the same operation as the component. This relies on Resonite 2026.11 /
+  ResoniteLink 0.13 setting reference-list targets on creation; `sync.REF_LIST_TWO_PASS = True` restores a
+  second pass for older builds.
+
+### Chunks and LODs
+
+- **Chunk Size** (`reso_chunk`) > 0 splits the evaluated mesh by triangle centre into `size × size` squares on
+  the ground plane. Each chunk is a child slot with its own mesh, renderer and collider, so Resonite can cull it
+  and an edit re-sends only the chunks whose content hash changed.
+- **LOD Levels** (`reso_lod`, 0-2) decimate the **whole mesh before chunking** by vertex clustering on a
+  world-aligned grid (`chunk/8` for LOD1, `chunk/4` for LOD2), flat shaded, keeping materials and corner
+  UVs/colours. Because every chunk sees the same cluster positions along its borders, neighbouring LOD chunks
+  meet without cracks.
+- Each chunk then gets an `LODGroup`: LOD0 → LOD1 at 30% of screen height, LOD1 → LOD2 at 10%. **Cull Below**
+  (`reso_lod_cull`) is the threshold of the last level (0 = never hidden); with no LOD levels it gives a
+  cull-only group.
+- Mesh colliders on chunks use the **coarsest** level: much cheaper, same footprint.
+- Collision-only objects (`*_col`) get no renderers and so no LODs.
+
+### Change tracking
+
+Converting a large mesh is the expensive part of a sync, so unchanged objects are not converted again.
+
+- With the add-on registered, the depsgraph handler records the uids of objects whose geometry, data or
+  properties changed (a mesh or curve update marks every object using it). Pure transform changes don't count:
+  transforms are compared on every sync anyway.
+- After a sync, the syncer remembers per object its settings fingerprint, its tag, its chunk tags with their
+  LOD-slot counts, its instance tags, the mesh assets it uses and its material uids, keyed by
+  `(ResoniteLink URL, collection name)`.
+- On the next sync an object is **reused without conversion** only if all of these hold:
+  - tracking is on and the cache belongs to this URL and collection;
+  - the root slot existed and has the same ID as last time (a root created during the previous sync had a
+    client-assigned ID, so the sync after it still converts everything);
+  - the object isn't marked dirty and this isn't Rebuild all;
+  - its settings fingerprint matches: object type, `_col` name, collider, chunk size, LOD levels, cull
+    threshold, material slot names, scatter mode and source collection;
+  - the world still holds exactly the object, chunk, LOD and instance tags it sent;
+  - all its mesh assets still exist and none of its materials was replaced.
+
+  A reused object only gets its name, visibility, transform and parent compared and updated.
+- A sync that fails puts its dirty marks back, so the next try converts those objects again.
+- Plain scripts that import the modules without registering the add-on have tracking off and convert
+  everything on every sync. Results are identical either way: `tools/test_changes.py` ends with a full
+  conversion that must find nothing to change.
+
+### What is never touched in-world
+
+- Anything outside the `ResoBuild: <collection>` root. The one exception: a slot at the world root with exactly
+  that name but no `rb:root` tag is removed and replaced.
+- Slots without an `rb:` tag, wherever they are (lights, grabbable props, ProtoFlux you add by hand).
+- Components other than `MeshRenderer`, `MeshCollider`, `BoxCollider`, `StaticMesh` and `LODGroup` on ResoBuild
+  slots. Rebuilds and Rebuild all remove and recreate only those five, so a `Grabbable` added to an object slot
+  stays.
+
+Things that **do** go: deleting an object in Blender deletes its slot with everything under it, hand-made
+children included. A chunk that no longer exists is removed with its children, and a rebuilt chunk replaces its
+LOD slots.
+
+## Terrain pipeline
+
+```
+layer stack ──► heightfield engine ──► rb_* point attributes ──► ResoBuild Terrain ──► ResoBuild Surface ──► scatter
+(obj.reso_stack)  (tiled if large)     on the base grid           modifier (GN)        modifier (GN)          objects (GN)
+```
+
+**1. Layer stack.** Layers run top to bottom on a `Field` covering the base grid's footprint in object space, so
+moving the object doesn't change the terrain. Resolution (`cell`, default 0.5 m) is independent of the mesh's
+grid spacing.
+
+| Group | Types |
+|---|---|
+| Shapes | Noise (fBm), Ridged, Billow, Cells (Worley), Island Falloff, Heightmap Image, Offset |
+| Operators | Terrace (with strata noise), Smooth, Clamp, Hydraulic Erosion, Thermal Erosion |
+| Splines | Path / River (flatten or carve-only along a curve), Ridge |
+
+Shapes blend by add, max, min, multiply or replace with an opacity. Every layer can be limited by a height band,
+slope band or noise mask. Presets: Terraced Plateaus, Rolling Hills, Eroded Mountains, Island, Canyon Lands;
+each also sets the modifier's terrace step and the Snow layer's snow line.
+
+**2. Heightfield engine and tiling.** If the footprint is larger than the stack's Tile Size (default 256 m), the
+stack runs through `run_tiled` with an overlap apron (default 64 m). Generators match exactly across tiles;
+erosion matches closely once the apron is wider than the distance flow travels. Generation is skipped when a
+hash of all layer parameters, curve points, image names and bounds is unchanged.
+
+**3. `rb_*` attributes.** Results are written onto the base grid as float point attributes:
+
+| Attribute | Meaning |
+|---|---|
+| `rb_height` | metres added on top of the base grid |
+| `rb_flow` | 0..1, where water gathers and runs (log of contributing area, fixed scale so tiles agree) |
+| `rb_deposit` | 0..1, where erosion laid down sediment |
+| `rb_wet` | 0..1, topographic wetness |
+| `rb_curv` | curvature in 1/m, positive in hollows |
+
+**4. Terrain modifier** (`ResoBuild Terrain`, one shared node group, rebuilt whenever a terrain is added, so
+add-on updates reach old files):
+adds its own optional noise (Height, Noise Scale, Detail, Seed; presets set Height to 0) and `rb_height`, snaps
+to Terrace Step, sets flat shading, projects UVs per face (top faces from above, steeper than Cliff Angle from
+the side along the dominant axis) at Tile Size metres per texture repeat, and sets material index 0/1 by slope.
+UVs are stored as the `UVMap` corner attribute.
+
+**5. Surface layers** (`ResoBuild Surface: <object>`, always kept last): replaces the mesh's material slots
+with the enabled layers' materials and sets each face's material index. Layer 1 is the base; each later layer
+paints over earlier ones where all its enabled rules hold: face-centre height, face slope, and an attribute
+(evaluated per face, missing attributes read 0). Breakup noise jitters height by up to ±2 m, slope by ±10° and
+the mask by ±0.2 at breakup 1. A non-base layer with no rules never paints. Changing any layer setting rebuilds
+the node group.
+
+**6. Scatter.** A scatter object has the terrain's transform and reads the terrain's evaluated mesh. Poisson
+points (density per m², minimum distance) on faces selected by surface layer index (first 16 layers), height,
+maximum slope and an attribute range; density is modulated by clustering noise; each point gets random yaw,
+optional alignment to the ground normal, random scale and a sink offset, and picks a random object from the
+collection.
+
+| Sync As | In Blender | In Resonite |
+|---|---|---|
+| Merged (default) | instances realized into one mesh | a normal chunked object (chunk = max(32 m, terrain chunk), Cull Below 0.02) with the sources' materials |
+| Instances | instances kept | one `rb:inst` slot per instance, all sharing the source object's mesh asset and collider settings |
+
+Populate adds five merged layers (Forest, Groves, Bushes, Rocks, Grass Tufts) from freshly generated assets,
+restricted to suitable surface layers and slopes and kept 0.2 m above the recorded water level. Grass tufts cull
+at 0.06. Running it again replaces the layers it made.
+
+## Visualisation
+
+All visualisation is Blender-only. It never changes the mesh or its materials, so nothing of it reaches
+Resonite.
+
+- **Snapshots.** Each Generate records, per layer run, its output (height after minus before), its mask and the
+  terrain after it, downsampled to at most 512 cells per side. Tiled terrains get their snapshots from an extra
+  coarse untiled pass (256 cells across). Snapshots are kept in memory per object name.
+- **Thumbnails.** 64 px images (`.RB <object> L<n> output|mask|result`, hidden from image lists) with preview
+  icons: the result thumbnail in the layer list, and output / mask / result in the layer panel.
+- **Preview Up To Layer.** Generates only down to the selected layer; selecting another layer regenerates.
+  Meant to be turned off before syncing.
+- **Overlay.** A GPU shader (`gpu` module) drawn after the scene in every 3D view, in any shading mode, with
+  alpha blending and a surface lift that grows with camera distance to avoid z-fighting. It colours the terrain
+  (the active object, or a chosen target) by a channel:
+
+  | Kind | Channels | Colouring |
+  |---|---|---|
+  | continuous | Height, Slope, Flow, Sediment, Wetness, Layer Mask, Layer Result | six-stop ramp |
+  | diverging | Curvature, Layer Output | blue / white / red, symmetric around 0 |
+  | categorical | Surface Layers, Resonite Chunks | one hue per id, outlined borders |
+
+  Options: opacity, contour lines at an interval (not for categorical), automatic (1st-99th percentile) or
+  fixed range, and a colour-bar legend. The vertex buffer is rebuilt when the terrain, channel, layer or range
+  changes. `channel_values()` computes the per-corner data in numpy, so it's testable headless.
+
+## Key decisions
+
+**Direct Python link, no helper process.** ResoniteLink can import meshes (`importMeshRawData`) and textures
+directly, so Blender pushes geometry straight into a running world. A small vendored WebSocket client in
+`link.py` means one button, live updates and nothing else to install or run.
+
+**No `.resonitepackage` generation (very low priority).** The package format is a ZIP of Resonite's internal
+records, which the wiki says may change at any moment, and it recommends ResoniteLink instead. To get a package,
+build live and save or export it in-game. A package writer for offline export stays a very low priority.
+
+**Stable tags, not stored IDs.** ResoniteLink has no save message and slot IDs change after a world reload, so
+ResoBuild finds its slots by tag and keeps no IDs in the .blend.
+
+**Member filtering against what Resonite reports.** Before setting members on a component type, the syncer asks
+`getComponentDefinition` once per type (falling back to adding a probe component to a scratch slot and reading
+it back). Unknown members are skipped and reported once as a warning, so a Resonite update that renames a field
+degrades gracefully instead of failing the sync.
+
+**Sculpt-preserving `rb_height`.** The layer stack never writes vertex positions. It writes `rb_height` (and the
+masks) as attributes, and the terrain modifier adds them on top of the base grid. Sculpting edits the base grid,
+so regenerating keeps it.
+
+**Chunking and LODs at sync time.** Chunks and LOD meshes are built from the evaluated mesh during sync rather
+than as Blender objects, so the Blender scene stays one object per terrain and every setting stays live.
+
+## Measured performance
+
+Measured on one desktop machine; treat the numbers as relative. Sources are the test scripts, their budgets,
+and the commit messages that introduced each change.
+
+| What | Result |
+|---|---|
+| Heightfield default stack at 512² cells (generators, 40 hydraulic + 10 thermal iterations) | about 1.7 s; `test_heightfield.py` budget: under 5 s |
+| Each preset at 128 m (add terrain + generate) | `test_stack.py` budget: under 10 s |
+| 128 m island with water and Populate | built in about 1 s, first sync about 1-2 s |
+| First sync of a 16-chunk terrain | 7.5 s before batching, 0.4 s after |
+| `test_incremental.py` run | 5.9 s before batching, 1.9 s after |
+| 1 km world: generation (2 m mesh, 1 m tiled simulation) | about 11 s; `test_scale.py` budget: under 60 s |
+| 1 km world: first sync (64 m chunks, 2 LOD levels, Populate at half density) | 36 s before the conversion speed-ups, 19 s after; about 14 s in later runs; budget: under 120 s |
+| 1 km world: no-op resync | 13 s, then 8 s with faster conversion, then 0.2 s with change tracking; budget: under 3 s |
+
+## Known limits and open items
+
+- **Change-tracking cache is in memory only.** After a Blender restart or add-on reload, the first sync (and,
+  if it creates the root, the second) converts everything. Results are the same, just slower.
+- **Dirty marks are global, the cache is per collection.** Every sync clears all dirty marks, but cache entries
+  are kept per `(URL, collection)`. So an object in collection B that is edited, then left unsynced while
+  collection A is synced, can be reused unchanged on the next sync of B. Rebuild all, or any edit to the object,
+  sends it again.
+- **Generation re-runs every tile on a layer change.** Caching per tile would only pay off for local layers
+  (splines).
+- **The stack's Tile Size and Tile Overlap have no UI.** They're set from Python (`obj.reso_stack.tile_size`,
+  `.apron`).
+- **Snapshots and thumbnails don't persist.** They live in memory per object name; reopen the file or rename
+  the terrain and you need to Generate again to see them.
+- **The overlay needs a GPU window.** The draw handlers are only registered when Blender isn't in background
+  mode; headless runs can test the data but not the drawing.
+- **ResoniteLink's port changes between sessions.** Read it from the Session dash each time. Looking it up
+  with OS tools can mislead: on Windows the listening port may show as owned by the Windows HTTP service (System)
+  rather than by Resonite.
+- **Same machine only.** Textures are imported with `importTexture2DFile` and a local file path (the image's PNG
+  or JPG on disk, or a PNG written to the system temp folder), so Resonite must be able to read Blender's files.
+  The client also only speaks `ws://`, not `wss://`.
+- **One texture per material.** Only the first Image Texture feeding Base Color (or an Emission / Background
+  Color) is sent, as the albedo or unlit texture. Smoothness and metallic are fixed at 0.
+- **Scatter in Instances mode isn't chunked or LOD'd**, and instances are matched by index, so a reseed updates
+  many slots.
+- **Water is a flat plane.** Rivers are carved channels in the terrain; there's no river water surface.
+- **Version dependency.** Sending reference lists in one pass relies on Resonite 2026.11 / ResoniteLink 0.13
+  (see `REF_LIST_TWO_PASS`).
+- **Not built (ideas from the original plan):** texel-density UV tools for props, a palette / atlas manager,
+  spawn points, lights and other Resonite extras, and offline package export.
