@@ -29,10 +29,26 @@ def _is_terrain(self, obj):
     return obj.type == "MESH"
 
 
+def safe_source(coll, *objs):
+    """True if `coll` can be a scatter source for a layer involving `objs` (scatter object, terrain).
+    A collection holding the scatter object itself (directly or through child collections) is refused by
+    Collection Info ("Collection contains current object") and makes a depsgraph cycle; one holding the
+    terrain would scatter the terrain over itself."""
+    if coll is None:
+        return False
+    objs = [o for o in objs if o is not None]
+    return not any(o in objs for o in coll.all_objects)
+
+
+def _is_source(self, coll):
+    return safe_source(coll, self.id_data, self.terrain)
+
+
 class ScatterSettings(bpy.types.PropertyGroup):
     terrain: PointerProperty(name="Terrain", type=bpy.types.Object, poll=_is_terrain, update=_changed)
-    collection: PointerProperty(name="Collection", type=bpy.types.Collection, update=_changed,
-                                description="Objects to scatter (one is picked at random per point)")
+    collection: PointerProperty(name="Collection", type=bpy.types.Collection, poll=_is_source, update=_changed,
+                                description="Objects to scatter (one is picked at random per point). Collections "
+                                            "holding this layer or its terrain can't be used")
     density: FloatProperty(name="Density", default=0.05, min=0.0, soft_max=10.0, update=_changed,
                            description="Instances per square metre (before rules and clustering)")
     min_distance: FloatProperty(name="Min Distance", default=2.0, min=0.0, unit="LENGTH", update=_changed)
@@ -76,8 +92,8 @@ def build_group(obj):
     N, L = ng.nodes, ng.links
     go = N.new("NodeGroupOutput")
     go.location = (1800, 0)
-    if s.terrain is None or s.collection is None:
-        return ng  # empty output until both are set
+    if s.terrain is None or not safe_source(s.collection, obj, s.terrain):
+        return ng  # empty output until both are set (and the collection doesn't hold this layer or the terrain)
 
     def mth(op, a, b=None, x=0, y=0):
         n = N.new("ShaderNodeMath")
@@ -264,6 +280,8 @@ def add_scatter(context, terrain, collection, name=None, **settings):
     obj = bpy.data.objects.new(name, me)
     for c in terrain.users_collection:
         c.objects.link(obj)
+    if collection is not None and not safe_source(collection, obj, terrain):
+        collection = None  # would contain the layer itself (cycle) or the terrain: leave it for the user to set
     obj.matrix_world = terrain.matrix_world.copy()
     # merged scatter syncs in chunks that Resonite hides once they're tiny on screen
     chunk = max(32.0, float(getattr(terrain, "reso_chunk", 0.0) or 0.0))  # match the terrain's chunks
@@ -345,6 +363,21 @@ class RESOBUILD_OT_populate(bpy.types.Operator):
 
 
 # ------------------------------------------------------------------------------------------- UI
+def default_source(context, terrain):
+    """Source collection for a new layer: the active collection if it has objects and doesn't hold the terrain
+    (the new layer is linked next to the terrain, so that also keeps the layer out of it), else the first
+    non-empty generated asset collection ("RB Assets/<Kind>"), else None."""
+    active = context.collection
+    if active is not None and active.objects and safe_source(active, terrain):
+        return active
+    from . import assets
+    root = bpy.data.collections.get(assets.ROOT)
+    for c in (root.children if root is not None else ()):
+        if c.all_objects and safe_source(c, terrain):
+            return c
+    return None
+
+
 class RESOBUILD_OT_add_scatter(bpy.types.Operator):
     bl_idname = "resobuild.add_scatter"
     bl_label = "Add Scatter Layer"
@@ -357,7 +390,11 @@ class RESOBUILD_OT_add_scatter(bpy.types.Operator):
 
     def execute(self, context):
         terrain = context.active_object
-        coll = context.collection if context.collection and context.collection.objects else None
+        coll = default_source(context, terrain)
+        active = context.collection
+        if active is not None and active.objects and coll is not active:
+            used = f"using '{coll.name}'" if coll is not None else "set the layer's Collection by hand"
+            self.report({"WARNING"}, f"'{active.name}' holds the terrain, so it can't be the scatter source; {used}")
         obj = add_scatter(context, terrain, coll)
         for o in context.view_layer.objects.selected:
             o.select_set(False)

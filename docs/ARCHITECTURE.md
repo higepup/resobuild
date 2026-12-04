@@ -180,23 +180,27 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 Converting a large mesh is the expensive part of a sync, so unchanged objects are not converted again.
 
 - With the add-on registered, the depsgraph handler records the uids of objects whose geometry, data or
-  properties changed (a mesh or curve update marks every object using it). Pure transform changes don't count:
-  transforms are compared on every sync anyway.
+  properties changed (a mesh or curve update marks every object using it), each with an increasing edit number.
+  Pure transform changes don't count: transforms are compared on every sync anyway.
 - After a sync, the syncer remembers per object its settings fingerprint, its tag, its chunk tags with their
   LOD-slot counts, its instance tags, the mesh assets it uses and its material uids, keyed by
-  `(ResoniteLink URL, collection name)`.
+  `(ResoniteLink URL, collection name)`, together with the edit number the sync started at.
 - On the next sync an object is **reused without conversion** only if all of these hold:
   - tracking is on and the cache belongs to this URL and collection;
   - the root slot existed and has the same ID as last time (a root created during the previous sync had a
     client-assigned ID, so the sync after it still converts everything);
-  - the object isn't marked dirty and this isn't Rebuild all;
+  - the object wasn't edited after this collection's last sync, and this isn't Rebuild all. Edit marks are never
+    cleared, so syncing collection A doesn't hide an edit that collection B still has to send;
   - its settings fingerprint matches: object type, `_col` name, collider, chunk size, LOD levels, cull
     threshold, material slot names, scatter mode and source collection;
   - the world still holds exactly the object, chunk, LOD and instance tags it sent;
-  - all its mesh assets still exist and none of its materials was replaced.
+  - all its mesh assets and materials still exist and none of its materials was replaced.
 
   A reused object only gets its name, visibility, transform and parent compared and updated.
-- A sync that fails puts its dirty marks back, so the next try converts those objects again.
+- A sync that fails records nothing, so the next try converts the edited objects again.
+- Every material a renderer points at counts as used, including on reused objects, so garbage collection
+  never deletes one from under an unchanged renderer (this includes the implicit `default` material for objects
+  without material slots).
 - Plain scripts that import the modules without registering the add-on have tracking off and convert
   everything on every sync. Results are identical either way: `tools/test_changes.py` ends with a full
   conversion that must find nothing to change.
@@ -286,9 +290,14 @@ Resonite.
 
 - **Snapshots.** Each Generate records, per layer run, its output (height after minus before), its mask and the
   terrain after it, downsampled to at most 512 cells per side. Tiled terrains get their snapshots from an extra
-  coarse untiled pass (256 cells across). Snapshots are kept in memory per object name.
-- **Thumbnails.** 64 px images (`.RB <object> L<n> output|mask|result`, hidden from image lists) with preview
-  icons: the result thumbnail in the layer list, and output / mask / result in the layer panel.
+  coarse untiled pass (256 cells across). They are keyed by a token stored on the object (`_rb_viz_token`), so
+  a rename keeps them, and saved in the .blend in `obj["_rb_viz"]`: at most 256 cells per side, float16,
+  zlib-compressed (about 450 KiB for a four-layer terrain). After a reopen they are read back lazily, so the
+  layer overlay channels use that coarser copy until the next Generate. Linked (read-only) objects keep them for
+  the session only.
+- **Thumbnails.** 64 px images (`.RB <token> L<n> output|mask|result`, hidden from image lists, not saved) with
+  preview icons: the result thumbnail in the layer list, and output / mask / result in the layer panel. A load
+  handler rebuilds them from the saved snapshots, so they come back without generating again.
 - **Preview Up To Layer.** Generates only down to the selected layer; selecting another layer regenerates.
   Meant to be turned off before syncing.
 - **Overlay.** A GPU shader (`gpu` module) drawn after the scene in every 3D view, in any shading mode, with
@@ -350,30 +359,7 @@ and the commit messages that introduced each change.
 
 ### Known bugs
 
-- **Dirty marks are global, the cache is per collection.** Every sync clears all dirty marks, but cache entries
-  are kept per `(URL, collection)`. So an object in collection B that is edited, then left unsynced while
-  collection A is synced, can be reused unchanged on the next sync of B. Rebuild all, or any edit to the object,
-  sends it again.
-- **The stack's Tile Size and Tile Overlap have no UI.** They're set from Python (`obj.reso_stack.tile_size`,
-  `.apron`).
-- **Snapshots and thumbnails don't persist.** They live in memory per object name; reopen the file or rename
-  the terrain and you need to Generate again to see them.
-- **Syncing the whole scene sends excluded objects.** With the panel's Collection empty, the scene collection
-  is synced, and `Syncer.run` takes `collection.all_objects`. That includes objects in collections excluded from
-  the view layer, such as the `RB Assets/<Kind>` scatter sources. Their slots are active, because `sync_object`
-  only checks the object's own `hide_render`, and `asset_collection()` sets `hide_render` on the collection, not
-  on its objects. So every asset variant shows up in Resonite at its own position (the origin). Workaround: set
-  the Collection explicitly to one that doesn't contain `RB Assets`.
-- **Add Scatter Layer can pick a source that contains the scatter object.** `RESOBUILD_OT_add_scatter` uses the
-  active collection as the source when it has objects. That is usually the terrain's collection, and
-  `add_scatter()` links the new scatter object into the terrain's collections. Blender's Collection Info node
-  then refuses the collection ("Collection contains current object"), the depsgraph reports a dependency cycle,
-  and the layer stays empty; it does not scatter the terrain over itself. Workaround: pick the scatter
-  collection by hand in the layer's settings (or make the source collection active before adding the layer).
-- **The overlay's Chunks channel shows chunks for unchunked objects.** `channel_values()` falls back to 16 m
-  when `reso_chunk` is 0, but sync sends such an object as one mesh. For chunked objects the chunks match
-  `convert.split` (same triangle centres, same axes and `i_j` keys). Workaround: read the channel only on
-  objects with Chunk Size > 0 (Add Terrain sets 16 m).
+None known.
 
 ### Limits
 

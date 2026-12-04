@@ -100,9 +100,15 @@ def _set_uid(blk, value):
 # A sync then reuses what it sent last time for an object that hasn't changed, instead of converting its mesh
 # again, after checking that the world still holds exactly those slots. Without the handler (plain scripts that
 # don't register the add-on) every sync converts everything.
+#
+# Edits are numbered, not cleared: each mark records the edit sequence number per uid, and each cache entry records
+# the number it was synced at. An object is dirty for a cache entry when it was edited after that entry's sync. So
+# syncing collection A never consumes an edit that collection B still has to send, and a failed sync (which writes
+# no cache entry) leaves every edit pending.
 _tracking = False
-_dirty: set[str] = set()                # uids of objects whose geometry or settings changed since the last sync
-_CACHE: dict[tuple, dict] = {}          # (url, collection) -> {"root": slot id, "objs": {uid: entry}}
+_seq = 0                                # edit sequence number; grows with every mark
+_edited: dict[str, int] = {}            # uid -> sequence number of its last geometry or settings change
+_CACHE: dict[tuple, dict] = {}          # (url, collection) -> {"root": slot id, "seq": edits seen, "objs": {uid: entry}}
 
 
 def note_updates(depsgraph):
@@ -124,14 +130,58 @@ def note_updates(depsgraph):
 def _mark(obj):
     uid = convert.setting(obj, "reso_uid", "")
     if uid:
-        _dirty.add(uid)
+        global _seq
+        _seq += 1
+        _edited[uid] = _seq
+
+
+def dirty_since(seq: int) -> set[str]:
+    """uids edited after edit sequence number `seq`."""
+    return {u for u, s in _edited.items() if s > seq}
 
 
 def set_tracking(on: bool):
     global _tracking
     _tracking = on
-    _dirty.clear()
+    _edited.clear()
     _CACHE.clear()
+
+
+# ---------------------------------------------------------------------------------------- what a sync sends
+def _find_layer_collection(lc, collection):
+    if lc.collection == collection:
+        return lc
+    for ch in lc.children:
+        found = _find_layer_collection(ch, collection)
+        if found is not None:
+            return found
+    return None
+
+
+def synced_objects(collection, view_layer=None) -> list:
+    """Objects a sync of `collection` sends as slots: those in it and in its child collections, skipping child
+    collections excluded from the view layer or disabled for render (and everything under them), like the
+    `RB Assets` scatter sources. Such objects can still be instanced by a scatter layer; they just get no slot of
+    their own. The synced collection itself always counts, even when excluded: picking it is explicit."""
+    if view_layer is None:
+        view_layer = getattr(bpy.context, "view_layer", None)
+    lc = _find_layer_collection(view_layer.layer_collection, collection) if view_layer is not None else None
+    out, seen = [], set()
+
+    def walk(col, lc):
+        for o in col.objects:
+            if o not in seen:
+                seen.add(o)
+                out.append(o)
+        lcs = {c.collection: c for c in lc.children} if lc is not None else {}
+        for ch in col.children:
+            clc = lcs.get(ch)
+            if ch.hide_render or (clc is not None and clc.exclude):
+                continue
+            walk(ch, clc)
+
+    walk(collection, lc)
+    return out
 
 
 # ---------------------------------------------------------------------------------------- syncer
@@ -448,8 +498,10 @@ class Syncer:
         return out
 
     def _stale(self, mats, mat_uids, data):
-        """Something the slot points at is gone: a replaced material or a mesh asset deleted in-world."""
-        return (any(mat_uids.get(m) in self.mats_replaced for m in mats)
+        """Something the slot points at is gone: a replaced material, a material that wasn't in the world when this
+        sync started (deleted in-world, or garbage-collected), or a mesh asset deleted in-world."""
+        return (any(mat_uids.get(m, "default") in self.mats_replaced for m in mats)
+                or any(mat_uids.get(m, "default") not in self.materials for m in mats)
                 or (data is not None and f"rb:mesh:{data.digest[:16]}" not in self.meshes))
 
     def sync_object(self, obj, uid, parent_slot_id, parent_world, mat_uids, depsgraph, force):
@@ -465,6 +517,7 @@ class Syncer:
         if (entry is not None and not force and uid not in self.dirty and entry["settings"] == settings
                 and slot is not None and self._world_matches(slot, entry)
                 and all(t in self.meshes for t in entry["meshes"])
+                and all(u in self.materials for u in entry["mat_uids"])
                 and not any(u in self.mats_replaced for u in entry["mat_uids"])):
             sid = slot["id"]
             changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id)
@@ -474,6 +527,9 @@ class Syncer:
             else:
                 self.stats["unchanged"] += 1
             self.used.update(entry["meshes"])
+            # its renderers still point at these materials; the implicit "default" one isn't in the scene's
+            # material list, so without this garbage collection would delete it from under them
+            self.used.update(f"rb:mat:{u}" for u in entry["mat_uids"])
             self.new_cache[uid] = entry
             self.stats["reused"] += 1
             return sid
@@ -494,7 +550,8 @@ class Syncer:
         config = _h(mesh_tag, [mat_uids.get(m, "default") for m in mats], collision_only, kind, box,
                     chunk if chunked else 0)
         tag = f"rb:obj:{uid}:{config}"
-        self._cur_mats.update(mat_uids.get(m, "default") for m in mats)
+        rmats = [] if collision_only else mats  # materials a renderer points at (collision-only: none)
+        self._cur_mats.update(mat_uids.get(m, "default") for m in rmats)
 
         if slot is None:
             sid = self.q.add_slot(parent_slot_id, obj.name, position=pos, rotation=rot, scale=sca,
@@ -504,7 +561,7 @@ class Syncer:
         else:
             sid = slot["id"]
             changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id)
-            rebuild = _tag(slot) != tag or force or self._stale(mats, mat_uids, data)
+            rebuild = _tag(slot) != tag or force or self._stale(rmats, mat_uids, data)
             if rebuild:
                 changes["tag"] = tag
             if changes:
@@ -538,8 +595,10 @@ class Syncer:
                                           collision_only, kind, [d.digest[:16] for d, _ in lods], cull,
                                           [[mat_uids.get(m, "default") for m in lm] for _, lm in lods])
             cur_chunks[key] = [ctag, 0 if collision_only else len(lods)]  # LOD slots exist only with renderers
-            self._cur_mats.update(mat_uids.get(m, "default") for m in cmats)
-            self._cur_mats.update(mat_uids.get(m, "default") for _, lm in lods for m in lm)
+            rmats = [] if collision_only else cmats  # materials a renderer points at (collision-only: none)
+            rlods = [(ld, [] if collision_only else lm) for ld, lm in lods]
+            self._cur_mats.update(mat_uids.get(m, "default") for m in rmats)
+            self._cur_mats.update(mat_uids.get(m, "default") for _, lm in rlods for m in lm)
             old = old_chunks.get(key)
             self.mesh(piece, f"{obj.name} {key}")
             for n, (ld, _) in enumerate(lods, start=1):
@@ -548,8 +607,8 @@ class Syncer:
                 csid = self.q.add_slot(sid, f"{obj.name} {key}", tag=ctag)
                 self.jobs.append(_Job(csid, False, piece, cmats, kind, collision_only, None, lods, cull))
                 self.stats["chunks sent"] += 1
-            elif _tag(old) != ctag or force or self._stale(cmats, mat_uids, piece) or \
-                    any(self._stale(lm, mat_uids, ld) for ld, lm in lods):
+            elif _tag(old) != ctag or force or self._stale(rmats, mat_uids, piece) or \
+                    any(self._stale(lm, mat_uids, ld) for ld, lm in rlods):
                 self.q.update_slot(old["id"], tag=ctag)
                 old_lods = [c["id"] for c in old.get("children") or [] if _tag(c).startswith("rb:lod:")]
                 self.jobs.append(_Job(old["id"], True, piece, cmats, kind, collision_only, None, lods, cull,
@@ -596,6 +655,7 @@ class Syncer:
         for key, old in old_insts.items():
             if int(key) >= len(insts):
                 self.q.remove_slot(old["id"])
+        self.used.update(f"rb:mat:{u}" for u in self._cur_mats)  # also those only an unchanged renderer uses
         self.new_cache[uid] = {"settings": settings, "tag": tag, "chunks": cur_chunks, "insts": cur_insts,
                                "meshes": sorted(self._cur_meshes), "mat_uids": sorted(self._cur_mats)}
         self._cur_meshes = None
@@ -680,10 +740,12 @@ class Syncer:
         self.load(collection.name)
         cache_key = (self.link.url, collection.name)
         prev = _CACHE.get(cache_key)
+        seq = _seq  # edits up to here are what this sync sends; later ones stay dirty for the next
         if _tracking and prev and self.root_existed and prev["root"] == self.root["id"]:
             self.cache = prev["objs"]
+            self.dirty = self.dirty | dirty_since(prev["seq"])
 
-        objs = [o for o in collection.all_objects]
+        objs = synced_objects(collection)
         obj_uids = ensure_uids(objs)
         mats = {s.material for o in objs for s in o.material_slots if s.material}
         # scatter layers bring their sources' materials (merged meshes carry them; instances use them)
@@ -740,23 +802,19 @@ class Syncer:
                 self.q.remove_slot(s["id"])
         self.flush()
         if _tracking:  # remember what was sent; a root created just now has a client ID, so start fresh next time
-            _CACHE[cache_key] = {"root": self.root["id"] if self.root_existed else None, "objs": self.new_cache}
+            _CACHE[cache_key] = {"root": self.root["id"] if self.root_existed else None, "seq": seq,
+                                 "objs": self.new_cache}
 
 
 def sync(url: str, collection=None, log=print, force=False) -> dict:
     collection = collection or bpy.context.scene.collection
-    depsgraph = bpy.context.evaluated_depsgraph_get()  # flushes pending updates into _dirty first
-    dirty = set(_dirty)
-    _dirty.clear()
+    depsgraph = bpy.context.evaluated_depsgraph_get()  # flushes pending updates into the edit marks first
     t0 = time.perf_counter()
-    try:
-        with Link(url) as link:
-            s = Syncer(link, log)
-            s.dirty = dirty
-            s.run(collection, depsgraph, force)
-    except BaseException:
-        _dirty.update(dirty)  # nothing was confirmed: keep them dirty for the next try
-        raise
+    # Syncer.run consumes only the edits made since this collection's last sync, and records what it sent only
+    # when it gets to the end: a failed sync leaves every edit pending for the next try.
+    with Link(url) as link:
+        s = Syncer(link, log)
+        s.run(collection, depsgraph, force)
     stats = {k: v for k, v in s.stats.items() if v}
     stats["seconds"] = round(time.perf_counter() - t0, 2)
     return stats

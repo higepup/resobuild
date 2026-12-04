@@ -68,6 +68,9 @@ They leave their scene in the world to look at.
 | `test_scatter.py` | optional | `--preview` renders | Scatter on the Grass layer only, slope limit, determinism, minimum distance, Merged mode. With a URL: merged and Instances sync, transparent water, no-op resync, reseed. |
 | `test_assets.py` | no | `--preview` renders | Every asset generator: determinism, triangle budgets, base at z = 0, flat shading, 16 px/m UVs, Closest materials, conversion, `RB Assets` collections. |
 | `test_viz.py` | no | no | Layer snapshots, thumbnails, Preview Up To Layer, every overlay channel's values, chunk channel matches sync's chunks, overlay never changes the mesh. |
+| `test_viz_persist.py` | no | no | Tiling settings in the stack panel, one chunk for unchunked objects, snapshots and thumbnails surviving a rename, save + reopen and a duplicate. |
+| `test_scatter_source.py` | no | no | Add Scatter Layer never picks a source holding the terrain or the layer (falls back to `RB Assets`, warns otherwise); the Collection picker refuses such collections. |
+| `test_sync_bugs.py` | no | no | Sync against an in-memory fake world: an edit in collection B survives a sync of A, a failed sync keeps edits, the default material survives reuse, a scene sync skips excluded and render-disabled collections while their scatter instances still work. |
 | `test_terrain.py` | optional | `--preview` renders | Add Terrain defaults. With a URL: 16 chunks, no-op sends nothing, a local edit re-sends only its chunks, LOD groups and 48 mesh assets, chunking off and on. |
 | `test_world.py` | optional | `--preview` renders | Preset terrain + water + Populate: every layer placed something, under 400k scatter triangles, nothing below the water line. With a URL: sync, no-op resync, terrain chunks with 3 LOD levels, scatter chunks with a cull-only LOD group. |
 | `test_scale.py` | optional | no | A 1 km world end to end with timings: tiled generation (under 60 s), LOD triangle counts, scatter triangles. With a URL: first sync (under 120 s) and no-op resyncs (under 3 s, everything reused). |
@@ -86,6 +89,9 @@ blender -b --factory-startup --python tools/test_surface.py [-- --preview out.pn
 blender -b --factory-startup --python tools/test_scatter.py [-- --preview out.png]
 blender -b --factory-startup --python tools/test_assets.py [-- --preview out.png]
 blender -b --factory-startup --python tools/test_viz.py
+blender -b --factory-startup --python tools/test_viz_persist.py [-- --blend PATH]
+blender -b --factory-startup --python tools/test_scatter_source.py
+blender -b --factory-startup --python tools/test_sync_bugs.py
 blender -b --factory-startup --python tools/spike.py -- --dry-run
 
 # Resonite optional (pass the URL to sync)
