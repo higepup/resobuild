@@ -55,10 +55,11 @@ t = time.perf_counter()
 a = convert.mesh_arrays(terrain, dg)
 print(f"terrain evaluate+convert {time.perf_counter() - t:.1f} s: {len(a.tris)} triangles")
 t = time.perf_counter()
-for q in (chunk / 8, chunk / 4):
-    d = convert.decimate(a, q)
-    print(f"  LOD grid {q:.0f} m: {len(d.tris)} triangles ({len(d.tris) / len(a.tris) * 100:.0f}%)")
-print(f"  decimation {time.perf_counter() - t:.1f} s")
+_, lods = convert.chunk_lods(a, chunk, 2)
+for n, lp in enumerate(lods, start=1):
+    nt = sum(len(v.tris) for v in lp.values())
+    print(f"  LOD{n} grid {convert.lod_grid(chunk, n):.0f} m: {nt} triangles ({nt / len(a.tris) * 100:.0f}%)")
+print(f"  chunks and decimation {time.perf_counter() - t:.1f} s")
 total_scatter = 0
 for obj in world.objects:
     if obj.reso_scatter.terrain is not None:

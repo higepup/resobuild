@@ -636,14 +636,12 @@ class Syncer:
         # chunks: child slots tagged rb:chunk:<key>:<hash>, each with its own mesh, renderer and collider
         old_chunks = {_tag(c).split(":")[2]: c for c in (slot or {}).get("children") or []
                       if _tag(c).startswith("rb:chunk:")}
-        pieces = {k: convert.pack(v) for k, v in convert.split(arrays, chunk).items()} if chunked else {}
-        # LODs: decimate the whole mesh first (crack-free chunk borders), then split it like the full mesh
+        # LODs: coarser copies of each chunk that keep its border exactly (crack-free between any levels)
         levels = int(convert.setting(obj, "reso_lod", 0) or 0) if chunked else 0
         cull = float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0) if chunked else 0.0
-        lod_pieces = []
-        for n in range(1, levels + 1):
-            coarse = convert.decimate(arrays, chunk / (8 / (2 ** (n - 1))))  # chunk/8, then chunk/4
-            lod_pieces.append({k: convert.pack(v) for k, v in convert.split(coarse, chunk).items() if len(v.tris)})
+        pieces, lod_pieces = convert.chunk_lods(arrays, chunk, levels) if chunked else ({}, [])
+        pieces = {k: convert.pack(v) for k, v in pieces.items()}
+        lod_pieces = [{k: convert.pack(v) for k, v in lp.items()} for lp in lod_pieces]
         for key, piece in pieces.items():
             cmats = self._mats(obj, piece)
             lods = [(lp[key], self._mats(obj, lp[key])) for lp in lod_pieces if key in lp]

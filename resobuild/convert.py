@@ -299,13 +299,45 @@ def split(a: MeshArrays, size: float) -> dict[str, MeshArrays]:
     return out
 
 
-def decimate(a: MeshArrays, q: float) -> MeshArrays:
+def open_border(a: MeshArrays) -> np.ndarray:
+    """Per vertex: True if it lies on an open edge (an edge of one triangle only). Positions are welded first,
+    so corners split by normal/UV/colour (flat shading) count as one vertex."""
+    _, pid = unique_rows(a.pos)
+    e = pid[a.tris]
+    e = np.concatenate([e[:, [0, 1]], e[:, [1, 2]], e[:, [2, 0]]])
+    e = np.sort(e[e[:, 0] != e[:, 1]], axis=1)
+    if not len(e):
+        return np.zeros(len(a.pos), bool)
+    edges, _, counts = unique_rows(e, counts=True)
+    return np.isin(pid, edges[counts == 1].reshape(-1))
+
+
+def faces_up(a: MeshArrays) -> bool:
+    """True if every non-degenerate triangle faces up (Resonite Y): the mesh is a heightfield seen from above."""
+    p = a.pos[a.tris].astype(np.float64)
+    n = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
+    return bool(len(n)) and bool(np.all(n[:, 1] > -1e-12))
+
+
+def decimate(a: MeshArrays, q: float, keep_border: bool = False, plan: bool = False) -> MeshArrays:
     """Coarser version for distant LODs: vertex clustering on a q-metre world-aligned grid, flat shaded.
 
-    Run it on the whole mesh *before* splitting into chunks: every chunk then sees the same cluster positions
-    along its borders, so neighbouring LOD chunks meet without cracks. Triangles that collapse are dropped;
-    surviving ones keep their material and their corners' UVs/colours."""
+    With keep_border, vertices on the mesh's open border keep their exact positions (each its own cluster).
+    chunk_lods runs it on each chunk: a coarse chunk then has exactly the border of its full-resolution chunk,
+    so neighbouring chunks meet without cracks whatever LOD level each one shows. With plan, cells are columns
+    (X/Z only): on a heightfield, 3-D cells split a column at height-band edges (terrace steps, slopes) into
+    clusters whose averaged points fold triangles over, upside down and so invisible from above.
+    Triangles that collapse are dropped; surviving ones keep their material and their corners' UVs/colours."""
     cid = np.floor(a.pos / q).astype(np.int64)
+    if plan:
+        cid[:, 1] = 0
+    if keep_border:
+        fixed = open_border(a)
+        if fixed.any():
+            _, pid = unique_rows(a.pos[fixed])
+            cid = np.concatenate([np.zeros((len(cid), 1), np.int64), cid], axis=1)
+            cid[fixed] = 0
+            cid[fixed, 0], cid[fixed, 1] = 1, pid  # a cluster per border position
     _, cluster, counts = unique_rows(cid, counts=True)
     cluster = cluster.reshape(-1)
     rep = np.zeros((len(counts), 3), np.float64)
@@ -338,6 +370,28 @@ def decimate(a: MeshArrays, q: float) -> MeshArrays:
         col = uniq[:, k:k + 4]
     return MeshArrays(pos=uniq[:, 0:3], nor=uniq[:, 3:6], uv=uv, col=col,
                       tris=inv.reshape(-1, 3).astype(np.int32), tri_mat=tri_mat, materials=a.materials)
+
+
+def lod_grid(chunk: float, level: int) -> float:
+    """Cluster size of LOD level 1, 2: chunk/8, then chunk/4."""
+    return chunk / (8 / (2 ** (level - 1)))
+
+
+def chunk_lods(a: MeshArrays, chunk: float, levels: int) -> tuple[dict, list[dict]]:
+    """The chunks of a mesh and their coarser LOD levels: ({key: piece}, [{key: LOD n piece}, ...]).
+
+    Each LOD chunk is decimated from its own full-resolution chunk with that chunk's border kept vertex for
+    vertex, so any mix of levels between neighbours is watertight (Resonite picks each chunk's level on its own
+    screen size). Clustering per chunk also keeps clusters from spanning two chunks. Heightfield chunks
+    (terrain) cluster in columns, so the coarse surface doesn't fold over."""
+    pieces = split(a, chunk)
+    lods = []
+    up = {k: faces_up(v) for k, v in pieces.items()} if levels else {}
+    for n in range(1, levels + 1):
+        q = lod_grid(chunk, n)
+        level = {k: decimate(v, q, keep_border=True, plan=up[k]) for k, v in pieces.items()}
+        lods.append({k: v for k, v in level.items() if len(v.tris)})
+    return pieces, lods
 
 
 def mesh_from_object(obj, depsgraph) -> MeshData | None:

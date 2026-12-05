@@ -191,10 +191,18 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 - **Chunk Size** (`reso_chunk`) > 0 splits the evaluated mesh by triangle centre into `size × size` squares on
   the ground plane. Each chunk is a child slot with its own mesh, renderer and collider, so Resonite can cull it
   and an edit re-sends only the chunks whose content hash changed.
-- **LOD Levels** (`reso_lod`, 0-2) decimate the **whole mesh before chunking** by vertex clustering on a
-  world-aligned grid (`chunk/8` for LOD1, `chunk/4` for LOD2), flat shaded, keeping materials and corner
-  UVs/colours. Because every chunk sees the same cluster positions along its borders, neighbouring LOD chunks
-  meet without cracks.
+- **LOD Levels** (`reso_lod`, 0-2) decimate **each chunk** by vertex clustering on a world-aligned grid
+  (`chunk/8` for LOD1, `chunk/4` for LOD2), flat shaded, keeping materials and corner UVs/colours
+  (`convert.chunk_lods`). Vertices on the chunk's open border are **kept exactly**, so every LOD level of a chunk
+  has the same border as its full-resolution mesh. Resonite picks each chunk's level on its own screen size
+  (sprinting widens the FOV, which moves every threshold), so neighbours often show different levels; with
+  identical borders any mix is watertight. (Decimating the whole mesh before chunking, as earlier versions did,
+  gave zig-zag coarse borders at averaged heights: see-through cracks wherever a chunk met a neighbour at
+  another level.) The cost is the border's vertices: LOD2 of a 16 m chunk on a 1 m grid is about 18% of LOD0's
+  triangles (it was about 8%).
+- Heightfield chunks (every triangle facing up, like terrain) cluster in **columns** (X/Z only). 3-D cells cut a
+  column at height-band edges (terrace steps, steep slopes) into separate clusters whose averaged points fold
+  triangles over: upside down, they are back-face culled and show as holes from above.
 - Each chunk then gets an `LODGroup`: LOD0 → LOD1 at 30% of screen height, LOD1 → LOD2 at 10%. **Cull Below**
   (`reso_lod_cull`) is the threshold of the last level (0 = never hidden); with no LOD levels it gives a
   cull-only group.
