@@ -115,8 +115,9 @@ if bpy is not None:
         if _convert.measuring_shapes:  # a sync is moving shape keys to measure them; nothing was edited
             return
         _sync.note_updates(depsgraph)  # change tracking for every sync, auto or manual
-        from . import viz as _viz
+        from . import splat as _splat, viz as _viz
         _viz.note_updates(depsgraph)
+        _splat.note_updates(depsgraph)  # blend previews follow terrain edits
         if _auto["busy"] or not getattr(scene, "reso_auto", False):
             return
         if not any(isinstance(u.id, _RELEVANT) for u in depsgraph.updates):
@@ -183,6 +184,8 @@ if bpy is not None:
                     r.prop(obj, "reso_lod_cull")
                 box.operator("resobuild.pixel_setup", icon="TEXTURE")
                 mat = obj.active_material
+                if mat is not None and isinstance(mat.get("rb_preview_of"), bpy.types.Material):
+                    mat = mat["rb_preview_of"]  # a blend preview stands for its layer material
                 if mat:
                     box.label(text=mat.name, icon="MATERIAL")
                     row = box.row()

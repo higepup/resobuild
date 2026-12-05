@@ -16,6 +16,8 @@ import bpy
 from bpy.props import (BoolProperty, BoolVectorProperty, EnumProperty, FloatProperty, IntProperty,
                        PointerProperty, StringProperty)
 
+from . import terrain
+
 MOD = "ResoBuild Scatter"
 
 
@@ -83,8 +85,7 @@ class ScatterSettings(bpy.types.PropertyGroup):
 # ------------------------------------------------------------------------------------------- node group
 def build_group(obj):
     s = obj.reso_scatter
-    name = f"{MOD}: {obj.name}"
-    ng = bpy.data.node_groups.get(name) or bpy.data.node_groups.new(name, "GeometryNodeTree")
+    ng = terrain.object_group(obj, MOD)
     ng.nodes.clear()
     ng.interface.clear()
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")

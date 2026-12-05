@@ -32,11 +32,19 @@ def _sock(ng, name, kind, default=None, lo=None, hi=None, subtype=None, out=Fals
 
 
 def node_group():
-    """The terrain node group (rebuilt if it exists, so add-on updates reach old files)."""
+    """The terrain node group (rebuilt if it exists, so add-on updates reach old files). Rebuilding gives the
+    inputs new identifiers, so every modifier using the group gets its input values back by socket name."""
     ng = bpy.data.node_groups.get(GROUP)
+    saved = []
     if ng is None:
         ng = bpy.data.node_groups.new(GROUP, "GeometryNodeTree")
     else:
+        names = {it.identifier: it.name for it in ng.interface.items_tree
+                 if getattr(it, "in_out", "") == "INPUT" and it.socket_type != "NodeSocketGeometry"}
+        for o in bpy.data.objects:
+            for m in o.modifiers:
+                if m.type == "NODES" and m.node_group == ng:
+                    saved.append((m, {names[k]: m[k] for k in names if k in m.keys()}))
         ng.nodes.clear()
         ng.interface.clear()
     _sock(ng, "Geometry", "NodeSocketGeometry")
@@ -184,7 +192,29 @@ def node_group():
     L.new(store.outputs[0], mat.inputs["Geometry"])
     L.new(math_node("SUBTRACT", 1.0, top.outputs[0], 950, 200), mat.inputs["Material Index"])
     L.new(mat.outputs[0], go.inputs[0])
+    for m, values in saved:
+        for it in ng.interface.items_tree:
+            if getattr(it, "in_out", "") == "INPUT" and it.name in values:
+                m[it.identifier] = values[it.name]
     return ng
+
+
+def object_group(obj, mod_name):
+    """The node group for an object's per-object modifier (`<mod_name>: <object>`), never one another object
+    uses: the modifier's own group if nobody else has it (renamed to follow the object), else an unused group of
+    that name, else a new one. (Looking it up by name alone let a renamed terrain's group be taken over by the
+    next object given its old name, and duplicates share their original's.)"""
+    name = f"{mod_name}: {obj.name}"
+    mod = obj.modifiers.get(mod_name)
+    ng = mod.node_group if mod is not None else None
+    if ng is not None and ng.users - int(ng.use_fake_user) <= 1:
+        if ng.name != name and bpy.data.node_groups.get(name) is None:
+            ng.name = name
+        return ng
+    ng = bpy.data.node_groups.get(name)
+    if ng is not None and ng.users - int(ng.use_fake_user) > 0:
+        ng = None
+    return ng or bpy.data.node_groups.new(name, "GeometryNodeTree")
 
 
 # ------------------------------------------------------------------------------------------- textures
