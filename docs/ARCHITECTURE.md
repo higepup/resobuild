@@ -71,8 +71,14 @@ regular; then regenerate, surface rebuild and `water.resize_water`), and its UI.
 
 **`surface`**: surface layers (`obj.reso_surface`): an ordered list of materials with height, slope and
 attribute-mask rules plus noise breakup, and per-layer paint and erase brush collections (under `RB Brushes`,
-disabled for render), compiled into a per-object `ResoBuild Surface: <object>` node group. Default layers
+disabled for render), compiled into a per-object `ResoBuild Surface: <object>` node group (the modifier keeps its own group across
+renames; `terrain.object_group`, also used for scatter groups). Default layers
 Grass, Dirt, Sand, Snow, Rock with seeded placeholder tiles.
+
+**`splat`**: blended surface layers (Blend Layers). Builds each blended chunk's colour (weight) map from the
+evaluated terrain, picks the at most 4 layers per chunk, packs per-layer height maps, marks the blended top
+triangles for sync, and keeps the Blender viewport preview (object-linked preview materials). See
+[Blended surface layers](#blended-surface-layers).
 
 **`scatter`**: scatter layers (`obj.reso_scatter`): a separate object whose `ResoBuild Scatter: <object>` node
 group reads a terrain through Object Info and instances a collection on Poisson-disc points, filtered by surface
@@ -119,8 +125,8 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 |---|---|---|
 | `rb:root` | `ResoBuild: <collection>` at the world root | |
 | `rb:assets`, `rb:textures`, `rb:materials`, `rb:meshes` | `Assets` and its three folders | |
-| `rb:tex:<file hash>:<P\|B>` | one per texture (P = Point, B = Bilinear) | `StaticTexture2D` |
-| `rb:mat:<material uid>:<hash>` | one per Blender material | `PBS_Metallic` or `UnlitMaterial` |
+| `rb:tex:<file hash>:<P\|B>[C]` | one per texture (P = Point, B = Bilinear, C = clamped edges: blend colour maps) | `StaticTexture2D` |
+| `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`) | `PBS_Metallic`, `UnlitMaterial` or `PBS_ColorSplatMetallic` |
 | `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
 | `rb:obj:<object uid>:<config hash>` | one per Blender object, nested by parenting | `MeshRenderer` (`SkinnedMeshRenderer` with blendshapes), `MeshCollider` or `BoxCollider` |
 | `rb:chunk:<i_j>:<hash>` | child of a chunked object, one per chunk | `MeshRenderer`, `MeshCollider`, `LODGroup` |
@@ -164,7 +170,7 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
   **Textures** with a SHA-256 of the PNG file plus the filter mode. Identical meshes and textures are imported
   once and shared; a reverted edit reuses the old asset.
 - **Materials** are addressed by uid, not content: a colour or texture change updates the existing component in
-  place. A lit/unlit flip changes the component type, so the material slot is replaced and every object using it
+  place. A blended layer set's uid comes from its object and its layers, so a new colour map updates it in place. A lit/unlit flip changes the component type, so the material slot is replaced and every object using it
   gets its renderers rebuilt.
 - **Garbage collection** at the end of each sync removes object slots whose uid is no longer in the collection
   (with everything under them), and texture, mesh and material slots nothing used this sync.
@@ -289,7 +295,8 @@ hash of all layer parameters, curve points, image names and bounds is unchanged.
 | `rb_curv` | curvature in 1/m, positive in hollows |
 
 **4. Terrain modifier** (`ResoBuild Terrain`, one shared node group, rebuilt whenever a terrain is added, so
-add-on updates reach old files):
+add-on updates reach old files; every modifier using it gets its input values back by socket name, since the
+rebuilt inputs have new identifiers):
 adds its own optional noise (Height, Noise Scale, Detail, Seed; presets set Height to 0) and `rb_height`, snaps
 to Terrace Step, sets flat shading, projects UVs per face (top faces from above, steeper than Cliff Angle from
 the side along the dominant axis) at Tile Size metres per texture repeat, and sets material index 0/1 by slope.
@@ -309,6 +316,10 @@ over every rule and the later layer wins where paint overlaps. Brushes are separ
 outside the generated mesh and survive regeneration; sync never sends them because `RB Brushes` is disabled for
 render.
 
+**5b. Blended surface layers** (`obj.reso_surface.blend`, on for new terrains): see
+[Blended surface layers](#blended-surface-layers). The per-face material indices above stay as they are; only
+what sync sends for the top faces changes.
+
 **6. Scatter.** A scatter object has the terrain's transform and reads the terrain's evaluated mesh. Poisson
 points (density per m², minimum distance) on faces selected by surface layer index (first 16 layers), height,
 maximum slope and an attribute range; density is modulated by clustering noise; each point gets random yaw,
@@ -323,6 +334,78 @@ collection.
 Populate adds five merged layers (Forest, Groves, Bushes, Rocks, Grass Tufts) from freshly generated assets,
 restricted to suitable surface layers and slopes and kept 0.2 m above the recorded water level. Grass tufts cull
 at 0.06. Running it again replaces the layers it made.
+
+## Blended surface layers
+
+Without blending every face shows one layer's material, so borders are 1-cell staircases. With **Blend Layers**
+(Width, Transition) sync draws the top faces of each chunk with Resonite's `PBS_ColorSplatMetallic`, which mixes
+4 albedo textures by a colour map (RGBA = weights of textures 0-3) and, with a packed height map and a small
+`HeightTransitionRange`, lets the brighter pixels of a layer win near a border: ragged, pixel-art borders. All of
+it is built in `splat.plan()` during sync, from the converted mesh (`MeshArrays`).
+
+- **Which faces.** Top faces are those whose UVs are the terrain modifier's top projection: `uv * Tile Size ==
+  object (x, y)` at every corner (steep faces are projected along X or Y and fail this, so no face attribute or
+  angle test is needed). Steep faces keep their per-face materials. Needs the `ResoBuild Terrain` modifier
+  (for Tile Size) and two or more enabled layers; otherwise the terrain syncs as before.
+- **Layer map.** One cell per base-grid cell (origin and spacing from the base mesh, like `stack.grid_cell`).
+  Each triangle's material index goes to the cell under its centre (top faces win over steep ones in a cell; cells
+  with no face take the nearest cell's layer).
+- **Blur.** One-hot per layer, then a separable box blur of half-width `Width / 2` cells (a straight border ramps
+  over Width metres; the bilinear sampling adds about one cell), renormalised at the terrain's edges so weights
+  still sum to 1. Weights are quantised to 8 bits with the rounding error put on the largest channel, so every
+  texel sums to exactly 255.
+- **Sets of 4.** Per chunk: blur its neighbourhood, take each present layer's peak (over its cells plus one ring,
+  which bilinear sampling reaches) and total weight; layers with a peak above 0.01 count, the 4 with the most
+  total weight are kept (ascending layer index = channels R, G, B, A). One layer only: the chunk keeps plain
+  per-face materials (it would look the same). Chunks with the same layer tuple share one material and one colour
+  map, cropped to their cells' bounding box plus one texel; in that map, cells of any other layer are first
+  given to the nearest kept layer (grown ring by ring) and then blurred, so weights never sum to 0. A layer
+  dropped this way shows a seam against a neighbouring chunk that keeps it.
+- **Mapping.** A top face has `uv0 = (x, y) / tile`. The shader samples the colour map at
+  `uv0 * ColorMapScale + ColorMapOffset` (checked in-world), so for a map whose texel (0, 0) is grid cell
+  `(i0, j0)` with `w x h` texels:
+
+  ```
+  ColorMapScale  = (tile / (w * cell),           tile / (h * cell))
+  ColorMapOffset = (-(x0 + i0 * cell) / (w * cell), -(y0 + j0 * cell) / (h * cell))
+  map_u = (x - x0 - i0 * cell) / (w * cell)     → texel k's centre is cell i0 + k's centre
+  ```
+
+  Texel row 0 (the bottom row as Blender stores images) is low V, i.e. low Y. The map is Bilinear, Clamp, uncompressed.
+  `TextureScale` is (1, 1): uv0 is already in tiles.
+- **Height map.** Per layer, the stored RGB mean of its texture normalised to 0..1, then mapped to floor..1
+  (`splat.height_floor`: `clamp(4 * Transition, 0.25, 0.8)`), nearest-resampled to the largest layer texture,
+  packed RGBA (a layer without a texture is a flat middle value), Point, Repeat, uncompressed. The shader's height
+  blend works on weight * height (in-world: zero-weight slots showed up in a pure layer's darkest texels, which
+  an additive `h + w` blend can't do): where every slot's product is below `HeightTransitionRange`, all four slots
+  show in about equal parts. Without the floor a layer's darkest texels (height 0; half of the 16 px grass tile)
+  let the other slots through even where its weight is 1; with it, a blend of up to 4 layers never drops below
+  the range at the default Transition.
+- **All four slots are always set.** A set of fewer than 4 layers fills the remaining slots with layer 0 (its
+  albedo texture, `AlbedoColorN` and height channel) at weight 0 in the colour map, so no channel of either
+  map is empty (the height map's alpha is never 0) and nothing can show a null slot, which renders white.
+  Albedo textures are the layers' own (shared with their `PBS_Metallic`); a layer with only a colour gets a 1x1
+  white texture and `AlbedoColorN`. Metallic and Smoothness are 0.
+- **Submeshes.** `plan()` sets the blended top triangles' `tri_mat` to `splat.SPLAT` (-1), so `pack()` puts them
+  in submesh 0 and steep faces follow, one submesh per material. Sync maps -1 to the chunk's `SplatSet` (a
+  pseudo-material with its own uid in `mat_uids`). `chunk_lods` decimates with the materials as before, so every
+  LOD level has the same split. The mesh digest doesn't depend on which layer a top face has, so a layer edit
+  re-sends only the colour map (and rebuilds the renderers of chunks whose layer set changed).
+- **Sync and change tracking.** The splat material is created or updated in place for every set of a converted
+  terrain, even when no renderer is rebuilt. Colour and height maps are PNGs in the temp folder, content-addressed
+  like other textures. The object's settings fingerprint includes Blend, Width, Transition and the digests of its
+  layer materials (their textures feed the splat materials); its cache entry remembers the splat textures, so a
+  reused terrain keeps them from garbage collection.
+- **Viewport preview.** Blender can't show the shader, so `splat.refresh_preview()` gives each material slot an
+  **object-linked** preview material (`RB Blend: <object> <n>`, with an `rb_preview_of` pointer to the layer
+  material): the mesh keeps the layer materials, face indices and scatter are untouched, and sync maps preview
+  materials back (`convert.slot_material`). Each preview shows its own layer on steep faces (normal test against
+  Cliff Angle) and, on top faces, a node group mixing every layer (no limit of 4) by channel-packed weight images
+  (`.RB blend <object> <n>`, same blur) and height images (`.RB height <image>`), with the shader's height blend
+  (weight * height with the same floor, transition from Transition, zero-weight layers never show). It is
+  refreshed from a timer after surface rebuilds, Blend setting changes and terrain geometry updates (the
+  depsgraph handler), skipped while in Edit/Sculpt mode, and never in background mode (scripts call it). Turning
+  Blend off restores data-linked slots.
 
 ## Visualisation
 
@@ -418,6 +501,12 @@ None known.
   The client also only speaks `ws://`, not `wss://`.
 - **One texture per material.** Only the first Image Texture feeding Base Color (or an Emission / Background
   Color) is sent, as the albedo or unlit texture. Smoothness and metallic are fixed at 0.
+- **Blended layers: 4 per chunk.** A chunk with more than 4 layers drops the least-weighted ones (their faces
+  take the nearest kept layer), which can show a seam against a neighbour that keeps them. Thin features (a
+  1-cell path) are diluted by the blur; lower Width keeps them. Layer materials are drawn lit with their albedo
+  texture and colour only (unlit, cutout or transparent flags don't apply to blended top faces). The viewport
+  preview blends every layer and uses an assumed height-blend formula, so it is close to, not identical with,
+  Resonite.
 - **Scatter in Instances mode isn't chunked or LOD'd**, and instances are matched by index, so a reseed updates
   many slots.
 - **Water is a flat plane.** Rivers are carved channels in the terrain; there's no river water surface.

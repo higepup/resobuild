@@ -33,6 +33,7 @@ def uri(v): return {"$type": "Uri", "value": v}
 def ref(target_id): return {"$type": "reference", "targetId": target_id}
 def enum(value, enum_type): return {"$type": "enum", "value": value, "enumType": enum_type}
 def enum_n(value, enum_type): return {"$type": "enum?", "value": value, "enumType": enum_type}  # nullable enum
+def f2(x, y): return {"$type": "float2", "value": {"x": float(x), "y": float(y)}}
 def f3(x, y, z): return {"$type": "float3", "value": {"x": x, "y": y, "z": z}}
 def colorx(r, g, bl, a=1.0, profile="sRGB"):
     return {"$type": "colorX", "value": {"r": r, "g": g, "b": bl, "a": a, "profile": profile}}

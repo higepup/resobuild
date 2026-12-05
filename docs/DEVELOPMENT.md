@@ -15,6 +15,7 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `stack.py`: terrain layer stack and presets; writes `rb_*` attributes onto the base grid.
   - `surface.py`, `scatter.py`, `water.py`, `assets.py`: surface layers, scatter layers and Populate, water,
     procedural assets.
+  - `splat.py`: blended surface layers (colour and height maps, sets of 4 per chunk, viewport preview).
   - `viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
   - `__init__.py`: add-on registration, properties, operators, sidebar panel, auto-sync.
 - `tools/`: test scripts, `fakeworld.py` (an in-memory Resonite world for sync tests that don't need Resonite),
@@ -75,6 +76,7 @@ They leave their scene in the world to look at.
 | `test_sync_bugs.py` | no | no | Sync against an in-memory fake world: an edit in collection B survives a sync of A, a failed sync keeps edits, the default material survives reuse, a scene sync skips excluded and render-disabled collections while their scatter instances still work. |
 | `test_shapes_visibility.py` | no | no | Against the fake world: shape keys become blendshapes on a `SkinnedMeshRenderer` (basis with keys at 0, deltas through modifiers), value changes update only the weights, lost weights are repaired, chunked objects bake; slots follow the eye icon, the viewport toggle, hidden collections and render visibility, collision-only objects only render visibility. |
 | `test_surface_brushes.py` | no | no | Surface layer brushes against the fake world: paint and erase per layer, paint wins over rules, the later layer wins on overlap, paint on the base layer, path brushes, moving and deleting brushes, scatter following painted areas, sync skipping `RB Brushes`, the brush panel's way back to the terrain. |
+| `test_splat.py` | no | no | Blended surface layers against the fake world: the colour map lines up with the grid (sampled at each top face's own UVs it gives that face's layer; texel centres on cell centres), texels sum to 255, Width sets the fade distance, a chunk with 5 layers drops the least used without zero-weight texels, steep faces keep per-face submeshes and LODs the same split, the preview leaves the mesh's materials alone; sync makes `PBS_ColorSplatMetallic` materials with the right maps, mapping and transition, a resync and a full re-conversion send nothing, a layer edit sends only colour maps, Blend off goes back to per-face materials. Also: adding a terrain keeps other terrains' modifier inputs and a renamed terrain's surface group. |
 | `test_resize.py` | no | no | Resize Terrain against the fake world: footprint, centre and cell, sculpting kept unstretched, new ground regenerated, surface layers and water following, a different cell, shrinking, a non-regular grid, chunk counts after a sync. |
 | `test_lod_seams.py` | no | no | Terraced, eroded and off-grid terrains split into chunks and LODs like a sync: every pair of neighbouring chunks is watertight at all 9 combinations of their LOD levels, no LOD mesh has holes or a border unlike its full-resolution chunk, no level adds downward-facing (see-through) triangles, each level no larger than the one before. |
 | `test_terrain.py` | optional | `--preview` renders | Add Terrain defaults. With a URL: 16 chunks, no-op sends nothing, a local edit re-sends only its chunks, LOD groups and 48 mesh assets, chunking off and on. |
@@ -101,6 +103,7 @@ blender -b --factory-startup --python tools/test_sync_bugs.py
 blender -b --factory-startup --python tools/test_shapes_visibility.py
 blender -b --factory-startup --python tools/test_surface_brushes.py
 blender -b --factory-startup --python tools/test_resize.py
+blender -b --factory-startup --python tools/test_splat.py
 blender -b --factory-startup --python tools/test_lod_seams.py
 blender -b --factory-startup --python tools/spike.py -- --dry-run
 

@@ -22,7 +22,7 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProp
                        PointerProperty, StringProperty)
 from mathutils import Vector
 
-from . import terrain
+from . import splat, terrain
 
 MOD = "ResoBuild Surface"
 MASKS = [("NONE", "None", "No mask rule"), ("rb_flow", "Flow", "Where water collects and runs"),
@@ -67,9 +67,28 @@ class SurfaceLayer(bpy.types.PropertyGroup):
                                    update=_changed, description="This layer's rules are off under these objects")
 
 
+def _blend_changed(self, context):
+    obj = self.id_data
+    if not isinstance(obj, bpy.types.Object) or obj.name in _building:
+        return
+    obj.update_tag()  # change tracking and auto-sync see it; sync re-converts (the settings are in its fingerprint)
+    if self.blend:
+        splat.schedule(obj)
+    else:
+        splat.clear_preview(obj)
+
+
 class SurfaceSettings(bpy.types.PropertyGroup):
     layers: CollectionProperty(type=SurfaceLayer)
     active: IntProperty(default=0)
+    blend: BoolProperty(name="Blend Layers", default=False, update=_blend_changed,
+                        description="Soft, height-blended borders between layers in Resonite (PBS_ColorSplatMetallic "
+                                    "on top faces, up to 4 layers per chunk); steep faces keep their own material")
+    blend_width: FloatProperty(name="Width", default=2.0, min=0.0, soft_max=16.0, unit="LENGTH",
+                               update=_blend_changed, description="How far a border fades from one layer to the next")
+    blend_sharpness: FloatProperty(name="Transition", default=0.05, min=0.001, max=1.0, update=_blend_changed,
+                                   description="Height blend range: small gives ragged, pixel-crisp borders "
+                                               "(texture brightness decides), large a smooth fade")
 
 
 # ------------------------------------------------------------------------------------------- node group
@@ -81,8 +100,7 @@ def _attr_name(layer) -> str | None:
 
 def build_group(obj):
     """(Re)build this object's surface node group from its layer list."""
-    name = f"{MOD}: {obj.name}"
-    ng = bpy.data.node_groups.get(name) or bpy.data.node_groups.new(name, "GeometryNodeTree")
+    ng = terrain.object_group(obj, MOD)
     ng.nodes.clear()
     ng.interface.clear()
     ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
@@ -286,6 +304,8 @@ def rebuild(obj):
             with bpy.context.temp_override(object=obj):
                 bpy.ops.object.modifier_move_to_index(modifier=mod.name, index=len(obj.modifiers) - 1)
         obj.data.update()
+        if obj.reso_surface.blend:
+            splat.schedule(obj)  # material slots may have been reset; weights follow the new rules
     finally:
         _building.discard(obj.name)
 
@@ -335,6 +355,7 @@ def add_default_layers(obj, px: int = 16, sea_level: float = -3.0, snow_line: fl
         layer("Snow", use_height=True, height_min=snow_line, use_slope=True, slope_max=math.radians(40),
               breakup=0.5)
         layer("Rock", use_slope=True, slope_min=math.radians(48), breakup=0.25)
+        s.blend = True
     finally:
         _building.discard(obj.name)
     rebuild(obj)
@@ -498,6 +519,14 @@ def draw(layout, obj):
     col.operator("resobuild.surface_remove", text="", icon="REMOVE")
     col.operator("resobuild.surface_move", text="", icon="TRIA_UP").direction = "UP"
     col.operator("resobuild.surface_move", text="", icon="TRIA_DOWN").direction = "DOWN"
+    col = box.column(align=True)
+    col.prop(s, "blend")
+    sub = col.row(align=True)
+    sub.active = s.blend
+    sub.prop(s, "blend_width")
+    sub.prop(s, "blend_sharpness")
+    if s.blend and splat.modifier_input(obj, "Tile Size") is None:
+        col.label(text="Blending needs the ResoBuild Terrain modifier", icon="ERROR")
     if not s.layers or s.active >= len(s.layers):
         return
     ly = s.layers[s.active]
