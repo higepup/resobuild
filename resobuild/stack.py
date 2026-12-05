@@ -450,6 +450,133 @@ class RESOBUILD_UL_stack(bpy.types.UIList):
             row.label(text=item.name, icon="MOD_DISPLACE" if item.kind in GENERATORS else "MODIFIER")
 
 
+# ------------------------------------------------------------------------------------------- resize
+def grid_cell(obj) -> float:
+    """The base grid's spacing (the most common gap between neighbouring vertex x positions)."""
+    me = obj.data
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    xs = np.unique(np.round(co[0::3], 4))
+    gaps = np.diff(xs)
+    gaps = gaps[gaps > 1e-4]
+    return float(np.median(gaps)) if len(gaps) else 1.0
+
+
+def _base_heights(me, x, y, cell):
+    """The base grid's z (your sculpting) at points x, y; 0 outside the old footprint. Bilinear on a regular
+    grid, a ray from above otherwise."""
+    co = np.empty(len(me.vertices) * 3, np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3).astype(np.float64)
+    x0, y0 = co[:, 0].min(), co[:, 1].min()
+    fi, fj = (co[:, 0] - x0) / cell, (co[:, 1] - y0) / cell
+    i, j = np.round(fi).astype(int), np.round(fj).astype(int)
+    nx, ny = i.max(), j.max()
+    regular = (np.abs(fi - i).max() < 1e-3 and np.abs(fj - j).max() < 1e-3
+               and len(co) == (nx + 1) * (ny + 1) and len(np.unique(j * (nx + 1) + i)) == len(co))
+    if regular:
+        z = np.zeros((ny + 1, nx + 1))
+        z[j, i] = co[:, 2]
+        gx, gy = (x - x0) / cell, (y - y0) / cell
+        inside = (gx >= -1e-6) & (gx <= nx + 1e-6) & (gy >= -1e-6) & (gy <= ny + 1e-6)
+        gx, gy = np.clip(gx, 0, nx), np.clip(gy, 0, ny)
+        ix, iy = np.minimum(gx.astype(int), max(nx - 1, 0)), np.minimum(gy.astype(int), max(ny - 1, 0))
+        tx, ty = gx - ix, gy - iy
+        ix1, iy1 = np.minimum(ix + 1, nx), np.minimum(iy + 1, ny)
+        h = (z[iy, ix] * (1 - tx) * (1 - ty) + z[iy, ix1] * tx * (1 - ty)
+             + z[iy1, ix] * (1 - tx) * ty + z[iy1, ix1] * tx * ty)
+        return np.where(inside, h, 0.0)
+    from mathutils import Vector
+    from mathutils.bvhtree import BVHTree
+    bvh = BVHTree.FromPolygons([tuple(v) for v in co], [tuple(p.vertices) for p in me.polygons])
+    top = co[:, 2].max() + 1.0
+    out = np.zeros(len(x))
+    for k, (px, py) in enumerate(zip(x, y)):
+        hit = bvh.ray_cast(Vector((px, py, top)), Vector((0, 0, -1)))
+        if hit[0] is not None:
+            out[k] = hit[0].z
+    return out
+
+
+def resize(obj, width: float, depth: float, cell: float | None = None) -> dict:
+    """Rebuild the base grid at width x depth metres around the same centre, keeping your sculpting where the old
+    grid was (unstretched; new ground is flat before the layers run). cell: grid spacing, default the current one.
+    Then regenerates the layers, rebuilds the surface layers and resizes the terrain's water."""
+    old = obj.data
+    x0, y0, sx, sy = _bounds(obj)
+    cx, cy = x0 + sx / 2, y0 + sy / 2
+    old_cell = grid_cell(obj)
+    cell = cell or old_cell
+    nx, ny = max(1, round(width / cell)), max(1, round(depth / cell))
+    gx, gy = np.meshgrid(cx + (np.arange(nx + 1) - nx / 2) * cell, cy + (np.arange(ny + 1) - ny / 2) * cell)
+    x, y = gx.ravel(), gy.ravel()
+    z = _base_heights(old, x, y, old_cell)
+    i, j = np.meshgrid(np.arange(nx), np.arange(ny))
+    a = (j * (nx + 1) + i).ravel()
+    faces = np.stack([a, a + 1, a + nx + 2, a + nx + 1], axis=1)
+    me = bpy.data.meshes.new(old.name)
+    me.vertices.add(len(x))
+    me.vertices.foreach_set("co", np.stack([x, y, z], axis=1).astype(np.float32).ravel())
+    me.loops.add(faces.size)
+    me.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
+    me.polygons.add(len(faces))
+    me.polygons.foreach_set("loop_start", (np.arange(len(faces)) * 4).astype(np.int32))
+    me.update()
+    me.validate()
+    for m in old.materials:
+        me.materials.append(m)
+    obj.data = me
+    if old.users == 0:
+        bpy.data.meshes.remove(old)
+    out = {"width": nx * cell, "depth": ny * cell, "cell": cell, "faces": len(faces)}
+    if obj.reso_stack.layers:
+        out["generate"] = generate(obj, force=True)
+    if getattr(obj, "reso_surface", None) is not None and obj.reso_surface.layers:
+        from . import surface
+        surface.rebuild(obj)
+    from . import viz, water
+    viz.mark_dirty()
+    out["water"] = water.resize_water(obj)
+    return out
+
+
+class RESOBUILD_OT_resize_terrain(bpy.types.Operator):
+    bl_idname = "resobuild.resize_terrain"
+    bl_label = "Resize Terrain"
+    bl_description = ("Make the terrain bigger or smaller around its centre. Your sculpting stays where it is, "
+                      "unstretched; then the layers regenerate and the water follows")
+    bl_options = {"REGISTER", "UNDO"}
+    width: FloatProperty(name="Width", default=256.0, min=1.0, unit="LENGTH", description="Size along X")
+    depth: FloatProperty(name="Depth", default=256.0, min=1.0, unit="LENGTH", description="Size along Y")
+    cell: FloatProperty(name="Cell", default=1.0, min=0.05, unit="LENGTH",
+                        description="Grid spacing, one quad per cell. Keep it to keep the mesh detail")
+
+    @classmethod
+    def poll(cls, context):
+        o = context.active_object
+        return o is not None and o.type == "MESH" and context.mode == "OBJECT"
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        _, _, sx, sy = _bounds(obj)
+        self.width, self.depth, self.cell = sx, sy, grid_cell(obj)
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "width")
+        col.prop(self, "depth")
+        col.prop(self, "cell")
+        faces = round(self.width / self.cell) * round(self.depth / self.cell)
+        col.label(text=f"{faces:,} faces", icon="ERROR" if faces > 2_000_000 else "INFO")
+
+    def execute(self, context):
+        st = resize(context.active_object, self.width, self.depth, self.cell)
+        self.report({"INFO"}, f"Terrain is now {st['width']:g} x {st['depth']:g} m ({st['faces']:,} faces)"
+                    + (f", {st['water']} water plane(s) resized" if st["water"] else ""))
+        return {"FINISHED"}
+
+
 class RESOBUILD_OT_stack_generate(bpy.types.Operator):
     bl_idname = "resobuild.stack_generate"
     bl_label = "Generate"
@@ -552,6 +679,7 @@ def draw(layout, obj):
     r = box.row(align=True)
     r.operator("resobuild.stack_generate", icon="FILE_REFRESH")
     r.prop(s, "auto", toggle=True)
+    box.operator("resobuild.resize_terrain", icon="FULLSCREEN_ENTER")
     r = box.row(align=True)
     r.prop(s, "preview_upto", toggle=True, icon="HIDE_OFF")
     if s.preview_upto:
@@ -592,7 +720,8 @@ def draw(layout, obj):
 
 
 classes = (HeightLayer, StackSettings, RESOBUILD_UL_stack, RESOBUILD_OT_stack_generate, RESOBUILD_OT_stack_preset,
-           RESOBUILD_OT_stack_add, RESOBUILD_OT_stack_remove, RESOBUILD_OT_stack_move)
+           RESOBUILD_OT_stack_add, RESOBUILD_OT_stack_remove, RESOBUILD_OT_stack_move,
+           RESOBUILD_OT_resize_terrain)
 
 
 def register():
