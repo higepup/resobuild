@@ -13,7 +13,11 @@ from resobuild import link as rlink, sync  # noqa: E402
 # ------------------------------------------------------------------------------------------ fake world
 MEMBERS = {"URL", "FilterMode", "Uncompressed", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
            "AlbedoColor", "Smoothness", "Metallic", "AlbedoTexture", "AlphaCutoff", "Mesh", "Materials", "LODs",
-           "Type", "CharacterCollider", "Size", "Offset", "BlendShapeWeights"}
+           "Type", "CharacterCollider", "Size", "Offset", "BlendShapeWeights",
+           # PBS_ColorSplatMetallic (blended surface layers)
+           "ColorMap", "ColorMapScale", "ColorMapOffset", "PackedHeightMap", "HeightTransitionRange",
+           "TextureScale", "TextureOffset"} | {f"{m}{k}" for m in ("AlbedoColor", "AlbedoTexture", "Metallic",
+                                                                  "Smoothness") for k in range(4)}
 
 
 class FakeWorld:

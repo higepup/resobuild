@@ -277,11 +277,15 @@ def unique_rows(a: np.ndarray, counts: bool = False):
     return (uniq, res[1].reshape(-1)) + ((res[2],) if counts else ())
 
 
+def chunk_index(a: MeshArrays, size: float) -> tuple[np.ndarray, np.ndarray]:
+    """Per triangle: the (i, j) of the chunk split() puts it in."""
+    centre = a.pos[a.tris].mean(axis=1)
+    return np.floor(centre[:, 0] / size).astype(np.int64), np.floor(centre[:, 2] / size).astype(np.int64)
+
+
 def split(a: MeshArrays, size: float) -> dict[str, MeshArrays]:
     """Chunks of size x size metres on Resonite's ground plane (X/Z), by triangle centre. Keys "i_j"."""
-    centre = a.pos[a.tris].mean(axis=1)
-    ci = np.floor(centre[:, 0] / size).astype(np.int64)
-    cj = np.floor(centre[:, 2] / size).astype(np.int64)
+    ci, cj = chunk_index(a, size)
     out = {}
     order = np.lexsort((cj, ci))  # group triangles by chunk with one sort (not one full scan per chunk)
     ci_s, cj_s = ci[order], cj[order]
@@ -432,6 +436,14 @@ def _upstream_image(socket):
     return None
 
 
+def slot_material(slot):
+    """A material slot's material as sync sees it: a ResoBuild blend preview material (object-linked, viewport
+    only) stands for the layer material it previews."""
+    m = slot.material
+    src = m.get("rb_preview_of") if m is not None else None
+    return src if isinstance(src, bpy.types.Material) else m
+
+
 def material_info(mat) -> MaterialInfo:
     info = MaterialInfo(name=mat.name if mat else "Default")
     if mat is None:
@@ -490,8 +502,14 @@ def image_file(img) -> str:
     w, h = img.size
     px = np.empty(w * h * 4, np.float32)
     img.pixels.foreach_get(px)
-    rgba8 = (np.clip(px, 0, 1) * 255 + 0.5).astype(np.uint8).reshape(h, w, 4)[::-1]
-    data = _png_bytes(w, h, np.ascontiguousarray(rgba8))
+    return png_file((np.clip(px, 0, 1) * 255 + 0.5).astype(np.uint8).reshape(h, w, 4))
+
+
+def png_file(rgba8: np.ndarray) -> str:
+    """(h, w, 4) uint8 pixels, row 0 at the bottom (V = 0, like Blender images), written to a temp PNG named by
+    its content hash; returns the path."""
+    h, w = rgba8.shape[:2]
+    data = _png_bytes(w, h, np.ascontiguousarray(rgba8[::-1]))
     folder = os.path.join(tempfile.gettempdir(), "resobuild")
     os.makedirs(folder, exist_ok=True)
     out = os.path.join(folder, hashlib.sha256(data).hexdigest()[:16] + ".png")

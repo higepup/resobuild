@@ -37,8 +37,8 @@ import uuid
 
 import bpy
 
-from . import convert
-from .link import Link, LinkError, b, colorx, enum, enum_n, f, f3, ref, uri
+from . import convert, splat
+from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, ref, uri
 
 MANAGED = ("MeshRenderer", "SkinnedMeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
 LOD_SCREEN = (0.3, 0.1)  # screen-height fractions where LOD0 -> LOD1 and LOD1 -> LOD2 switch
@@ -272,6 +272,8 @@ class Syncer:
         self.new_cache: dict = {}
         self.dirty: set = set()
         self._cur_meshes = None
+        self._cur_textures = None
+        self.mat_digest: dict[str, str] = {}  # material uid -> digest of what it was sent as this sync
         self.weight_checks: list[tuple[str, list[float]]] = []  # (slot id, weights) of existing skinned slots
 
     # ------------------------------------------------------------------ helpers
@@ -358,18 +360,25 @@ class Syncer:
 
     # ------------------------------------------------------------------ assets
     def texture(self, img, point: bool) -> str:
-        path = convert.image_file(img)
-        tag = f"rb:tex:{_file_hash(path)}:{'P' if point else 'B'}"
+        return self.texture_file(convert.image_file(img), img.name, point)
+
+    def texture_file(self, path: str, name: str, point: bool, clamp: bool = False) -> str:
+        """StaticTexture2D component id for a PNG/JPG file (content-addressed: imported once). clamp: the edges
+        don't wrap (blend colour maps); uncompressed when point filtered (pixel art) or clamped (weights)."""
+        tag = f"rb:tex:{_file_hash(path)}:{'P' if point else 'B'}{'C' if clamp else ''}"
         self.used.add(tag)
+        if self._cur_textures is not None:
+            self._cur_textures.add(tag)
         if tag in self.textures:
             return self.textures[tag]
-        slot = self.q.add_slot(self.tex_root["id"], img.name, tag=tag)
+        slot = self.q.add_slot(self.tex_root["id"], name, tag=tag)
+        wrap = enum("Clamp" if clamp else "Repeat", "TextureWrapMode")
         members = self._filter("StaticTexture2D", {
             "URL": uri(""),  # filled in by flush() once the import returns
             "FilterMode": enum_n("Point" if point else "Bilinear", "TextureFilterMode"),
-            "Uncompressed": b(point),  # block compression smears pixel art
-            "WrapModeU": enum("Repeat", "TextureWrapMode"),
-            "WrapModeV": enum("Repeat", "TextureWrapMode"),
+            "Uncompressed": b(point or clamp),  # block compression smears pixel art and weight maps
+            "WrapModeU": wrap,
+            "WrapModeV": wrap,
         })
         cid = self.q.add_component(slot, "StaticTexture2D", members)
         self.pending_textures.append((path, members))
@@ -378,41 +387,81 @@ class Syncer:
         return cid
 
     def material(self, mat, uid: str) -> str:
-        """Material component id; created, updated in place, or replaced when unlit/lit flips."""
+        """Material component id; created, updated in place, or replaced when unlit/lit flips. `mat` is a Blender
+        material (None: the default one) or a splat.SplatSet (a terrain's blended layers)."""
         if uid in self.mat_done:
             return self.mat_done[uid]
-        info = convert.material_info(mat)
-        tex = self.texture(info.image, info.point_filter) if info.image else None
-        type_name = "UnlitMaterial" if info.unlit else "PBS_Metallic"
-        digest = _h(type_name, info.color, info.alpha_clip, info.alpha_blend, tex and self._tex_tag_of(tex))
+        if isinstance(mat, splat.SplatSet):
+            type_name, members, digest = self._splat_members(mat)
+            name = mat.name
+        else:
+            info = convert.material_info(mat)
+            name = info.name
+            tex = self.texture(info.image, info.point_filter) if info.image else None
+            type_name = "UnlitMaterial" if info.unlit else "PBS_Metallic"
+            digest = _h(type_name, info.color, info.alpha_clip, info.alpha_blend, tex and self._tex_tag_of(tex))
+            col = colorx(*info.color)
+            blend = enum("Alpha" if info.alpha_blend else "Cutout" if info.alpha_clip else "Opaque", "BlendMode")
+            if info.unlit:
+                members = {"TintColor": col, "BlendMode": blend, "Texture": ref(tex)}
+            else:
+                members = {"AlbedoColor": col, "Smoothness": f(0.0), "Metallic": f(0.0), "BlendMode": blend,
+                           "AlbedoTexture": ref(tex)}
+                if info.alpha_clip:
+                    members["AlphaCutoff"] = f(0.5)
         tag = f"rb:mat:{uid}:{digest}"
         self.used.add(f"rb:mat:{uid}")
-        col = colorx(*info.color)
-        blend = enum("Alpha" if info.alpha_blend else "Cutout" if info.alpha_clip else "Opaque", "BlendMode")
-        if info.unlit:
-            members = {"TintColor": col, "BlendMode": blend, "Texture": ref(tex)}
-        else:
-            members = {"AlbedoColor": col, "Smoothness": f(0.0), "Metallic": f(0.0), "BlendMode": blend,
-                       "AlbedoTexture": ref(tex)}
-            if info.alpha_clip:
-                members["AlphaCutoff"] = f(0.5)
+        self.mat_digest[uid] = digest
         slot = self.materials.get(uid)
         comp = self.component(slot, type_name) if slot else None
         if slot and comp:
             if _tag(slot) != tag:
                 self.set_members(comp["id"], type_name, members)
-                self.q.update_slot(slot["id"], tag=tag, name=info.name)
+                self.q.update_slot(slot["id"], tag=tag, name=name)
                 self.stats["materials changed"] += 1
             cid = comp["id"]
         else:
             if slot:  # type flipped: replace the slot; objects using it get their renderers refreshed
                 self.q.remove_slot(slot["id"])
                 self.mats_replaced.add(uid)
-            sid = self.q.add_slot(self.mat_root["id"], info.name, tag=tag)
+            sid = self.q.add_slot(self.mat_root["id"], name, tag=tag)
             cid = self.add(sid, type_name, members)
             self.stats["materials changed"] += 1
         self.mat_done[uid] = cid
         return cid
+
+    def _splat_members(self, ss: "splat.SplatSet"):
+        """PBS_ColorSplatMetallic members for a set of up to 4 layers: the colour map (bilinear, clamped), packed
+        height map (point) and each layer's albedo texture and colour, all four slots filled; plus a digest."""
+        infos = [convert.material_info(m) for m in ss.mats]
+        cmap = self.texture_file(convert.png_file(ss.rgba), f"{ss.name} map", point=False, clamp=True)
+        floor = splat.height_floor(ss.transition)
+        hkey = tuple((i.image.name, tuple(i.image.size)) if i.image else None for i in infos) + (round(floor, 6),)
+        if hkey not in self.height_files:
+            self.height_files[hkey] = convert.png_file(splat.packed_heights([i.image for i in infos], floor))
+        hmap = self.texture_file(self.height_files[hkey], f"{ss.name} heights", point=True)
+        members = {"ColorMap": ref(cmap), "ColorMapScale": f2(*ss.scale), "ColorMapOffset": f2(*ss.offset),
+                   "PackedHeightMap": ref(hmap), "HeightTransitionRange": f(ss.transition),
+                   "TextureScale": f2(1.0, 1.0), "TextureOffset": f2(0.0, 0.0)}
+        desc = [self._tex_tag_of(cmap), self._tex_tag_of(hmap), [round(v, 9) for v in ss.scale + ss.offset],
+                round(ss.transition, 6)]
+        for k in range(splat.MAX_LAYERS):
+            # slots past the set's layers repeat layer 0 (weight 0 in the colour map, layer 0's height channel):
+            # a null slot renders white wherever the height blend lets a zero-weight slot through
+            info = infos[k] if k < len(infos) else infos[0]
+            tex = self.texture(info.image, info.point_filter) if info.image else self._white()
+            col = info.color[:3] + (1.0,)
+            members[f"AlbedoColor{k}"] = colorx(*col)
+            members[f"AlbedoTexture{k}"] = ref(tex)
+            members[f"Metallic{k}"] = f(0.0)
+            members[f"Smoothness{k}"] = f(0.0)
+            desc.append([col, tex and self._tex_tag_of(tex)])
+        return "PBS_ColorSplatMetallic", members, _h("PBS_ColorSplatMetallic", desc)
+
+    def _white(self) -> str:
+        """A 1x1 white texture, for blended layers whose material has a colour but no image."""
+        import numpy as np
+        return self.texture_file(convert.png_file(np.full((1, 1, 4), 255, np.uint8)), "white", point=True)
 
     def _tex_tag_of(self, comp_id: str) -> str:
         return next((t for t, c in self.textures.items() if c == comp_id), comp_id)
@@ -531,15 +580,19 @@ class Syncer:
             return mr
         return self.add(sid, type_name, {**members, "Materials": _ref_list(targets)})
 
-    def _mats(self, obj, data):
+    def _mats(self, obj, data, blend=None):
         """Material per submesh: the object's slot when it has one, else the evaluated mesh's own (merged scatter
-        and other realized instances bring their materials with them)."""
+        and other realized instances bring their materials with them). The blended top faces' submesh
+        (splat.SPLAT) gets the chunk's splat.SplatSet."""
         if not data:
             return []
         slots = obj.material_slots
         out = []
         for i in data.material_indices:
-            m = slots[i].material if i < len(slots) else None
+            if i == splat.SPLAT:
+                out.append(blend)
+                continue
+            m = convert.slot_material(slots[i]) if 0 <= i < len(slots) else None
             if m is None and i < len(data.materials):
                 m = data.materials[i]
             out.append(m)
@@ -564,11 +617,15 @@ class Syncer:
 
         # unchanged since the last sync, and the world still holds what we sent: reuse it, convert nothing
         settings = self._settings_key(obj)
+        if settings[-1] is not None:  # blended layers: their materials' content goes into the splat materials
+            settings.append([self.mat_digest.get(mat_uids.get(convert.slot_material(s), "default"))
+                             for s in obj.material_slots])
         slot = self.objects.get(uid)
         entry = self.cache.get(uid) if self.cache is not None else None
         if (entry is not None and not force and uid not in self.dirty and entry["settings"] == settings
                 and slot is not None and self._world_matches(slot, entry)
                 and all(t in self.meshes for t in entry["meshes"])
+                and all(t in self.textures for t in entry.get("textures", ()))
                 and all(u in self.materials for u in entry["mat_uids"])
                 and not any(u in self.mats_replaced for u in entry["mat_uids"])):
             sid = slot["id"]
@@ -579,6 +636,7 @@ class Syncer:
             else:
                 self.stats["unchanged"] += 1
             self.used.update(entry["meshes"])
+            self.used.update(entry.get("textures", ()))  # colour and height maps of its splat materials
             # its renderers still point at these materials; the implicit "default" one isn't in the scene's
             # material list, so without this garbage collection would delete it from under them
             self.used.update(f"rb:mat:{u}" for u in entry["mat_uids"])
@@ -587,7 +645,7 @@ class Syncer:
             self.new_cache[uid] = entry
             self.stats["reused"] += 1
             return sid
-        self._cur_meshes, self._cur_mats = set(), set()
+        self._cur_meshes, self._cur_mats, self._cur_textures = set(), set(), set()
         cur_chunks, cur_insts = {}, {}
 
         arrays = None
@@ -595,10 +653,18 @@ class Syncer:
             arrays = convert.mesh_arrays(obj, depsgraph, blendshapes=weights is not None)
         kind = "mesh" if collision_only else str(convert.setting(obj, "reso_collider", "none")).lower()
         chunked = arrays is not None and chunk > 0
+        # blended surface layers: top faces of each chunk get a splat material (marked SPLAT in tri_mat)
+        blends = {} if collision_only else splat.plan(obj, arrays, chunk if chunked else 0.0)
+        for ss in {id(v): v for v in blends.values()}.values():
+            ss.mats = [convert.slot_material(obj.material_slots[i]) if i < len(obj.material_slots) else None
+                       for i in ss.layers]
+            ss.name = f"{obj.name} blend " + " + ".join(m.name if m else "Default" for m in ss.mats)
+            mat_uids[ss] = f"{uid}b" + _h(list(ss.layers), [mat_uids.get(m, "default") for m in ss.mats])[:8]
+            self.material(ss, mat_uids[ss])  # created or updated in place even when no renderer is rebuilt
         data = convert.pack(arrays) if arrays is not None and not chunked else None
         if arrays is None or not arrays.shapes:
             weights = None  # no blendshapes after all (e.g. a modifier changes the topology): baked
-        mats = self._mats(obj, data)
+        mats = self._mats(obj, data, blends.get(""))
         mesh_tag = f"rb:mesh:{data.digest[:16]}" if data else None
         box = self._box(obj) if kind == "box" else None
         config = _h(mesh_tag, [mat_uids.get(m, "default") for m in mats], collision_only, kind, box,
@@ -643,8 +709,8 @@ class Syncer:
         pieces = {k: convert.pack(v) for k, v in pieces.items()}
         lod_pieces = [{k: convert.pack(v) for k, v in lp.items()} for lp in lod_pieces]
         for key, piece in pieces.items():
-            cmats = self._mats(obj, piece)
-            lods = [(lp[key], self._mats(obj, lp[key])) for lp in lod_pieces if key in lp]
+            cmats = self._mats(obj, piece, blends.get(key))
+            lods = [(lp[key], self._mats(obj, lp[key], blends.get(key))) for lp in lod_pieces if key in lp]
             ctag = f"rb:chunk:{key}:" + _h(piece.digest[:16], [mat_uids.get(m, "default") for m in cmats],
                                           collision_only, kind, [d.digest[:16] for d, _ in lods], cull,
                                           [[mat_uids.get(m, "default") for m in lm] for _, lm in lods])
@@ -712,8 +778,8 @@ class Syncer:
         self.used.update(f"rb:mat:{u}" for u in self._cur_mats)  # also those only an unchanged renderer uses
         self.new_cache[uid] = {"settings": settings, "tag": tag, "chunks": cur_chunks, "insts": cur_insts,
                                "meshes": sorted(self._cur_meshes), "mat_uids": sorted(self._cur_mats),
-                               "skinned": weights is not None}
-        self._cur_meshes = None
+                               "textures": sorted(self._cur_textures), "skinned": weights is not None}
+        self._cur_meshes = self._cur_textures = None
         return sid
 
     @staticmethod
@@ -724,7 +790,8 @@ class Syncer:
         return [obj.type, obj.name.lower().endswith("_col"), str(convert.setting(obj, "reso_collider", "none")),
                 float(convert.setting(obj, "reso_chunk", 0.0) or 0.0), int(convert.setting(obj, "reso_lod", 0) or 0),
                 round(float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0), 6),
-                [s.material.name if s.material else "" for s in obj.material_slots], scat]
+                [m.name if m else "" for m in map(convert.slot_material, obj.material_slots)], scat,
+                splat.settings_key(obj)]
 
     @staticmethod
     def _world_matches(slot, entry):
@@ -813,6 +880,7 @@ class Syncer:
     def run(self, collection, depsgraph, force=False):
         self.used: set[str] = set()
         self.mat_done: dict[str, str] = {}
+        self.height_files: dict = {}
         self.mats_replaced: set[str] = set()
         self.jobs: list[_Job] = []
         self.load(collection.name)
@@ -825,7 +893,7 @@ class Syncer:
 
         objs = synced_objects(collection)
         obj_uids = ensure_uids(objs)
-        mats = {s.material for o in objs for s in o.material_slots if s.material}
+        mats = {m for o in objs for m in map(convert.slot_material, o.material_slots) if m}
         # scatter layers bring their sources' materials (merged meshes carry them; instances use them)
         self.instances: dict[str, list] = {}
         self.source_cache: dict = {}
