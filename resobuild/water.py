@@ -33,10 +33,17 @@ def water_material(px: int = 16):
     return mat
 
 
-def add_water(context, terrain, level: float = -3.0, margin: float = 0.0, px: int = 16):
-    """A water plane covering the terrain's footprint (plus margin) at `level` metres in terrain space."""
-    corners = np.array([list(c) for c in terrain.bound_box])
-    lo, hi = corners.min(axis=0), corners.max(axis=0)
+def _water_mesh(terrain, margin: float = 0.0):
+    """A pixel-water grid covering the terrain's footprint (plus margin); returns (mesh, footprint centre)."""
+    if terrain.type == "MESH" and len(terrain.data.vertices):
+        # the base grid itself: bound_box is stale right after the grid is replaced (Resize Terrain)
+        co = np.empty(len(terrain.data.vertices) * 3, np.float32)
+        terrain.data.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        lo, hi = co.min(axis=0), co.max(axis=0)
+    else:
+        corners = np.array([list(c) for c in terrain.bound_box])
+        lo, hi = corners.min(axis=0), corners.max(axis=0)
     size = float(max(hi[0] - lo[0], hi[1] - lo[1]) + 2 * margin)
     cell = max(1.0, float(getattr(terrain, "reso_chunk", 0.0) or 16.0))
     me = terrain_mod.grid_mesh("Water", size, cell)
@@ -48,20 +55,59 @@ def add_water(context, terrain, level: float = -3.0, margin: float = 0.0, px: in
     lv = np.empty(len(me.loops), np.int32)
     me.loops.foreach_get("vertex_index", lv)
     me.uv_layers["UVMap"].data.foreach_set("uv", co[lv][:, :2].ravel())
+    return me, (lo + hi) / 2, cell
+
+
+def _place(obj, terrain, centre, level):
+    obj.matrix_world = terrain.matrix_world.copy()
+    obj.location = terrain.matrix_world @ Vector((centre[0], centre[1], level))
+
+
+def add_water(context, terrain, level: float = -3.0, margin: float = 0.0, px: int = 16):
+    """A water plane covering the terrain's footprint (plus margin) at `level` metres in terrain space."""
+    me, centre, cell = _water_mesh(terrain, margin)
     me.materials.append(water_material(px))
     obj = bpy.data.objects.new("Water", me)
     for c in terrain.users_collection:
         c.objects.link(obj)
-    centre = (lo + hi) / 2
-    obj.matrix_world = terrain.matrix_world.copy()
-    obj.location = terrain.matrix_world @ Vector((centre[0], centre[1], level))
+    _place(obj, terrain, centre, level)
     if hasattr(obj, "reso_chunk"):
         obj.reso_chunk = cell
     else:
         obj["reso_chunk"] = cell
+    obj["reso_water_of"] = terrain  # so resizing the terrain can resize its water
     terrain["reso_water_level"] = float(level)  # scatter (Populate) keeps plants above it
     _set_beach(terrain, level)
     return obj
+
+
+def waters_of(terrain) -> list:
+    """Water planes made for this terrain: marked by add_water, or (older files) a "Water*" object using the
+    Water material in one of the terrain's collections."""
+    out = [o for o in bpy.data.objects if o.get("reso_water_of") == terrain]
+    if out:
+        return out
+    cols = set(terrain.users_collection)
+    return [o for o in bpy.data.objects if o.type == "MESH" and o.name.startswith("Water")
+            and cols & set(o.users_collection) and any(m and m.name.startswith("Water") for m in o.data.materials)]
+
+
+def resize_water(terrain) -> int:
+    """Rebuild the water planes of a terrain to its current footprint, keeping their level and materials."""
+    n = 0
+    for obj in waters_of(terrain):
+        level = (terrain.matrix_world.inverted() @ obj.matrix_world.translation).z
+        old = obj.data
+        me, centre, cell = _water_mesh(terrain)
+        for m in old.materials:
+            me.materials.append(m)
+        obj.data = me
+        if old.users == 0:
+            bpy.data.meshes.remove(old)
+        _place(obj, terrain, centre, level)
+        obj["reso_water_of"] = terrain
+        n += 1
+    return n
 
 
 def _set_beach(terrain, level):

@@ -65,7 +65,9 @@ flow accumulation, wetness, noise, distance to a polyline. `run_tiled()` evaluat
 overlap aprons and feathered blending.
 
 **`stack`**: the terrain layer stack (`obj.reso_stack`): 14 layer types, blend modes, masks, the five presets,
-generation (writes `rb_*` attributes onto the base grid), change detection by parameter hash, and its UI.
+generation (writes `rb_*` attributes onto the base grid), change detection by parameter hash, resizing (a new
+base grid around the same centre, sculpted heights resampled bilinearly, or by raycast when the grid isn't
+regular; then regenerate, surface rebuild and `water.resize_water`), and its UI.
 
 **`surface`**: surface layers (`obj.reso_surface`): an ordered list of materials with height, slope and
 attribute-mask rules plus noise breakup, and per-layer paint and erase brush collections (under `RB Brushes`,
