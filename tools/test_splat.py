@@ -8,11 +8,16 @@
 - Blend Width sets how far a straight border fades.
 - A chunk with more than 4 layers keeps the 4 most used; the dropped layer's cells get the nearest kept layer,
   so no texel has zero weight.
-- Steep faces keep their per-face materials in their own submeshes; LOD levels keep the same split.
+- Steep faces (side faces) blend too, in their side plane: the ground's layer above a wall fades down it and the
+  ground's layer at its foot fades up, over min(Width, wall height / 2), into the wall's own layer (synthetic
+  wall, sampled through the side map's mapping like the shader); a wall with the same layer all round gets no
+  side map; ground next to a wall keeps its own layer (no cliff layer in any top map). Side submeshes follow
+  the top one, only where a side set exists; LOD levels keep the same split.
 - Sync makes PBS_ColorSplatMetallic materials with the right textures, mapping and transition; chunk and LOD
   renderers use them for submesh 0. A second sync sends nothing; a layer edit re-sends only the colour map; Blend
   off goes back to per-face materials.
-- The viewport preview uses object-linked slots and leaves the mesh's materials and face indices alone.
+- The viewport preview uses object-linked slots and leaves the mesh's materials and face indices alone; its side
+  atlases give the same weights as the synced side maps.
 """
 import os
 import sys
@@ -45,8 +50,13 @@ def plan(obj, chunk=16.0):
     return a, own, splat.plan(obj, a, chunk)
 
 
-def sets_of(blends):
-    return list({id(v): v for v in blends.values()}.values())
+def sets_of(blends, side=False):
+    """Unique top (or side) splat sets of a plan."""
+    return list({id(v): v for d in blends.values() for v in d.values() if (v.facing >= 0) == side}.values())
+
+
+def top_keys(blends):
+    return [k for k, d in blends.items() if splat.SPLAT in d]
 
 
 def add_brush(obj, layer, shape, at, scale=(1, 1, 1), exact=True):
@@ -91,14 +101,17 @@ for width in (0.0, 2.0):
     s.blend_width = width
     a, own, blends = plan(t)
     top = splat.top_triangles(a, tile)
-    check(f"[w={width}] blended chunks found", len(blends) >= 4, len(blends))
+    check(f"[w={width}] blended chunks found", len(top_keys(blends)) >= 4, len(blends))
     marked = a.tri_mat == splat.SPLAT
     check(f"[w={width}] only top triangles are marked", not (marked & ~top).any())
     keys = np.array([f"{i}_{j}" for i, j in zip(*convert.chunk_index(a, 16.0))])
-    in_blended = np.isin(keys, list(blends))
+    in_blended = np.isin(keys, top_keys(blends))
     check(f"[w={width}] every top triangle of a blended chunk is marked", (marked == (top & in_blended)).all())
-    check(f"[w={width}] side triangles keep their material", (a.tri_mat[~top] == own[~top]).all()
-          and (~top).sum() > 100, int((~top).sum()))
+    sidem = a.tri_mat <= -2
+    check(f"[w={width}] steep triangles keep their material or get a side code", (~top).sum() > 100
+          and ((a.tri_mat[~top] == own[~top]) | sidem[~top]).all() and not (sidem & top).any(), int((~top).sum()))
+    if width == 0.0:
+        check("[w=0] no side maps (nothing to fade over)", not sets_of(blends, side=True) and not sidem.any())
     bad = fair = 0
     for ss in sets_of(blends):
         sums = ss.rgba.astype(int)[..., :len(ss.layers)].sum(axis=2)
@@ -139,23 +152,35 @@ print("submeshes and LODs")
 s.blend_width = 2.0
 a, own, blends = plan(t)
 pieces, lods = convert.chunk_lods(a, 16.0, 2)
-ok_first = ok_lod = steep = 0
+ok_first = ok_lod = side_ok = lodsides = nsides = 0
 for key, piece in pieces.items():
     d = convert.pack(piece)
-    if key in blends:
-        ok_first += d.material_indices[0] == splat.SPLAT
-        steep += len(d.material_indices) > 1
+    mi = d.material_indices
+    codes = sorted((c for c in blends.get(key, {}) if c != splat.SPLAT), reverse=True)
+    want = ([splat.SPLAT] if splat.SPLAT in blends.get(key, {}) else []) + codes
+    side_ok += mi[:len(want)] == want and all(m >= 0 for m in mi[len(want):])  # top, sides (-2, -3, ...), slots
+    if splat.SPLAT in blends.get(key, {}):
+        ok_first += mi[0] == splat.SPLAT
         for lv in lods:
             if key in lv:
                 ld = convert.pack(lv[key])
                 ok_lod += (ld.material_indices[0] == splat.SPLAT
-                           and set(ld.material_indices) <= set(d.material_indices))
+                           and set(ld.material_indices) <= set(mi))
     else:
-        check(f"unblended chunk {key} has no splat submesh", splat.SPLAT not in d.material_indices)
-check("every blended chunk: submesh 0 is the splat", ok_first == len(blends), (ok_first, len(blends)))
-check("some blended chunks have steep-face submeshes", steep > 0, steep)
+        check(f"unblended chunk {key} has no splat submesh", splat.SPLAT not in mi)
+    for lv in lods:
+        if key in lv and codes:
+            lodsides += sum(c in convert.pack(lv[key]).material_indices for c in codes)
+            nsides += len(codes)
+nb = len(top_keys(blends))
+check("every blended chunk: submesh 0 is the splat", ok_first == nb, (ok_first, nb))
+check("submeshes: top splat, then side splats (exactly the chunk's side sets), then per-face materials",
+      side_ok == len(pieces), (side_ok, len(pieces)))
+check("some chunks have side splat submeshes", any(c <= -2 for d in blends.values() for c in d))
 check("LOD levels keep the splat as submesh 0 and only the chunk's materials",
-      ok_lod == sum(1 for lv in lods for k in lv if k in blends), ok_lod)
+      ok_lod == sum(1 for lv in lods for k in lv if k in top_keys(blends)), ok_lod)
+check("LOD levels keep the side submeshes (where their faces survive decimation)", lodsides >= 0.9 * nsides,
+      (lodsides, nsides))
 
 # ------------------------------------------------------------------------------------------ flat: width
 print("blend width")
@@ -207,7 +232,7 @@ add_brush(f, ROCK, "PLANE", (12.0, 12.0), (0.15, 0.15, 1))
 for ly in fs.layers:
     ly.breakup = 0.0
 a, own, blends = plan(f)
-ss = blends.get("-1_-1")
+ss = blends.get("-1_-1", {}).get(splat.SPLAT)
 mask_chunk = np.array([k == "-1_-1" for k in (f"{i}_{j}" for i, j in zip(*convert.chunk_index(a, 16.0)))])
 present = np.unique(own[mask_chunk])
 check("the chunk holds 5 layers", len(present) == 5, present)
@@ -220,6 +245,121 @@ check("Rock's faces are still drawn by the splat material", (a.tri_mat[rock] == 
 for o in [o for o in bpy.data.objects if o.name.startswith("Brush")]:
     bpy.data.objects.remove(o)
 
+# ------------------------------------------------------------------------------------------ side blend: synthetic
+print("side blend: synthetic wall")
+
+
+def wall_mesh(below, wall, above, height=4.0, n=16):
+    """Ground at z = 0 for x < 8, a wall rising over x 8..9 to `height` (facing -X), ground at `height` beyond:
+    corners (Blender winding), layer, top, side axis per triangle."""
+    def h(x):
+        return 0.0 if x <= 8 else height
+    B, lay, top_, ax = [], [], [], []
+    for j in range(n):
+        for i in range(n):
+            p = [(x, y, h(x)) for x, y in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))]
+            for tri in ((p[0], p[1], p[2]), (p[0], p[2], p[3])):
+                B.append(tri)
+                lay.append(below if i < 8 else above if i > 8 else wall)
+                top_.append(i != 8)
+                ax.append(-1 if i != 8 else 0)
+    return np.array(B, float), np.array(lay), np.array(top_), np.array(ax, np.int8)
+
+
+def wall_sets(below, wall, above, height=4.0, width=2.0):
+    B, lay, top_, ax = wall_mesh(below, wall, above, height)
+    z0 = np.zeros(len(B), np.int64)
+    sf = splat.side_field(splat.Grid(0.0, 0.0, 1.0, 16, 16), B, lay, top_, ax, z0, z0, width, 5)
+    return sf, splat.side_sets(sf, z0, z0, False, 1.0, 0.05)
+
+
+def wall_profile(ss, layer, zs, y=5.3):
+    """Weight of a layer up the wall at height zs, sampled through the side UVs (y, z) / tile like the shader."""
+    uv = np.stack([np.full(len(zs), y), zs], axis=1)
+    return splat.sample(ss, uv)[:, list(ss.layers).index(layer)]
+
+
+sf, got = wall_sets(GRASS, ROCK, SNOW)
+check("a grass / rock / snow wall gets one side set, facing -X", len(got) == 1 and got[0][1] == splat.side_code(1)
+      and got[0][3].layers == (GRASS, SNOW, ROCK), [(g_[1], g_[3].layers) for g_ in got])
+ss = got[0][3]
+check("its texels sum to 255, unused channels empty", (ss.rgba[..., :3].astype(int).sum(axis=2) == 255).all()
+      and (ss.rgba[..., 3] == 0).all())
+zs = np.linspace(0.0, 4.0, 81)
+snow, grass, rock = (wall_profile(ss, ly, zs) for ly in (SNOW, GRASS, ROCK))
+want_snow = np.clip(1 - (4 - zs) / 2.0, 0, 1)   # Width 2 on a 4 m wall: 2 m fades from the top and the foot
+want_grass = np.clip(1 - zs / 2.0, 0, 1)
+check("top edge: the ground above's layer (Snow) has weight ~1", snow[-2] > 0.95, snow[-2])
+check("foot: the ground below's layer (Grass) has weight ~1", grass[1] > 0.95, grass[1])
+check("Snow fades down over Width, Grass up, Rock in between (sampled like the shader)",
+      np.abs(snow - want_snow).max() < 0.02 and np.abs(grass - want_grass).max() < 0.02
+      and np.abs(rock - (1 - want_snow - want_grass)).max() < 0.02,
+      (np.abs(snow - want_snow).max(), np.abs(grass - want_grass).max()))
+_, got = wall_sets(GRASS, ROCK, SNOW, width=1.0)
+check("Width 1: Rock alone from 1 m below the top to 1 m above the foot",
+      (wall_profile(got[0][3], ROCK, np.linspace(1.0, 3.0, 21)) > 0.98).all())
+_, got = wall_sets(GRASS, ROCK, GRASS, height=2.0)
+mid = wall_profile(got[0][3], ROCK, np.array([1.0]))[0] if got else -1
+check("a wall lower than 2 x Width fades over half its height each way: Rock at its middle", mid > 0.98, mid)
+for lays in ((ROCK, ROCK, ROCK), (GRASS, GRASS, GRASS)):
+    _, got = wall_sets(*lays)
+    check(f"same layer below, on and above the wall {lays}: no side map", not got, len(got))
+_, got = wall_sets(ROCK, ROCK, SNOW)
+check("rock below, snow above: a side map with Snow and Rock only", len(got) == 1 and got[0][3].layers == (SNOW, ROCK),
+      got and got[0][3].layers)
+
+# ------------------------------------------------------------------------------------------ side blend: terrain
+print("side blend: terrain")
+a, own, blends = plan(t)
+top = splat.top_triangles(a, tile)
+sides = sets_of(blends, side=True)
+check("side sets: texels sum to 255, unused channels empty",
+      all((ss.rgba[..., :len(ss.layers)].astype(int).sum(axis=2) == 255).all()
+          and (ss.rgba[..., len(ss.layers):] == 0).all() for ss in sides), len(sides))
+steep_only = set(np.unique(own[~top]).tolist()) - set(np.unique(own[top]).tolist())
+check("ground next to a wall keeps its own layer: no steep-only layer in any top map",
+      steep_only and not any(set(ss.layers) & steep_only for ss in sets_of(blends)),
+      (steep_only, [ss.layers for ss in sets_of(blends)]))
+# walls' top edges and feet, through the real UVs: the adjacent ground's layer has (nearly) all the weight
+B = splat.blender_corners(a)
+code_of = a.tri_mat
+keys = np.array([f"{i}_{j}" for i, j in zip(*convert.chunk_index(a, 16.0))])
+corner_layer = {}
+for k in np.flatnonzero(top):
+    for p in B[k]:
+        corner_layer.setdefault(tuple(np.round(p, 4)), set()).add(int(own[k]))
+edge_w = {1: [], -1: []}
+for k in np.flatnonzero(code_of <= -2):  # sample along each wall edge shared with ground, just inside the face
+    ss = blends[keys[k]][int(code_of[k])]
+    c = B[k].mean(axis=0)
+    uvk = a.uv[a.tris[k]][[0, 2, 1]]
+    ai = 1 if int(code_of[k]) >= -3 else 0   # along-axis: object y for faces facing X, x for faces facing Y
+    P = B[k][:, [ai, 2]]
+    d1, d2 = P[1] - P[0], P[2] - P[0]
+    area2 = abs(d1[0] * d2[1] - d1[1] * d2[0])
+    if area2 < 0.5 * np.linalg.norm(np.cross(B[k][1] - B[k][0], B[k][2] - B[k][0])):
+        continue  # squashed by its side projection (flat, or facing the other axis than its quad): a smear anyway
+    for e0, e1 in ((0, 1), (1, 2), (2, 0)):
+        l0 = corner_layer.get(tuple(np.round(B[k][e0], 4)))
+        l1 = corner_layer.get(tuple(np.round(B[k][e1], 4)))
+        if not l0 or not l1 or len(l0 | l1) > 1 or abs(B[k][e0][2] - B[k][e1][2]) > 1e-3:
+            continue  # a level edge whose ends touch ground of one layer
+        ly = next(iter(l0))
+        if ly not in ss.layers or abs(B[k][e0][2] - c[2]) < 1e-3:
+            continue
+        for tt in np.linspace(0.1, 0.9, 9):
+            p = B[k][e0] + tt * (B[k][e1] - B[k][e0])
+            q = p + 0.05 * (c - p) / np.linalg.norm(c - p)
+            uv = (uvk[e0] + tt * (uvk[e1] - uvk[e0])) + (q - p)[[ai, 2]] / tile
+            edge_w[1 if p[2] > c[2] else -1].append(splat.sample(ss, uv[None])[0, list(ss.layers).index(ly)])
+for kd, nm in ((1, "top edge"), (-1, "foot")):
+    w = np.array(edge_w[kd])
+    print(f"  {nm}: {len(w)} points, adjacent ground layer weight median {np.median(w):.2f}, "
+          f">= 0.8 on {(w >= 0.8).mean():.0%}")
+    check(f"walls' {nm}: the adjacent ground's layer has weight >= 0.8 along most of it", len(w) > 100
+          and (w >= 0.8).mean() > 0.9, (len(w), (w >= 0.8).mean() if len(w) else None))
+print("  side field:", splat.LAST_STATS)
+
 # ------------------------------------------------------------------------------------------ preview
 print("preview")
 splat.refresh_preview(t)
@@ -231,6 +371,27 @@ check("preview: the mesh keeps the layer materials", [m.name for m in t.data.mat
 check("preview: sync sees the layer materials", [convert.slot_material(sl) for sl in t.material_slots]
       == list(t.data.materials))
 check("preview: weight images exist", bpy.data.images.get(".RB blend Hills 0") is not None)
+# the preview's side atlases hold the same weights as the synced side maps (sampled at each side face's centre)
+W_, sfp, g_, chunk_ = splat.preview_fields(t)
+atl = [splat.side_atlas(sfp, f) for f in range(4)]
+diffs = []
+Bc = splat.blender_corners(a).mean(axis=1)
+ci_, cj_ = convert.chunk_index(a, 16.0)
+for k in np.flatnonzero(a.tri_mat <= -2):
+    ss = blends[keys[k]][int(a.tri_mat[k])]
+    fc = -2 - int(a.tri_mat[k])
+    A_, mp = atl[fc]
+    c = Bc[k]
+    full = splat.sample_atlas(A_, mp, [c[1] if fc < 2 else c[0]], [c[2]], [ci_[k] if fc < 2 else cj_[k]])[0]
+    if full[list(ss.layers)].sum() < 0.99:
+        continue  # a layer the synced set dropped (more than 4)
+    synced = splat.sample(ss, a.uv[a.tris[k]].mean(axis=0)[None])[0, :len(ss.layers)]
+    diffs.append(np.abs(synced - full[list(ss.layers)]).max())
+diffs = np.array(diffs)
+check("preview side atlases match the synced side maps (max weight difference < 0.02 on 98% of side faces)",
+      len(diffs) > 100 and (diffs < 0.02).mean() > 0.98, (len(diffs), (diffs < 0.02).mean() if len(diffs) else 0))
+check("preview: side atlas images exist", bpy.data.images.get(".RB side +X Hills 0") is not None
+      and bpy.data.images.get(".RB side -Y Hills 0") is not None)
 
 # ------------------------------------------------------------------------------------------ sync
 print("sync")
@@ -239,14 +400,17 @@ st = sync.sync(URL, None, log=lambda *x: None)
 print("first sync:", st)
 splats = comps("PBS_ColorSplatMetallic")
 a, own, blends = plan(t)
-check("one splat material per layer set", len(splats) == len(sets_of(blends)) >= 3,
-      (len(splats), len(sets_of(blends))))
-by_scale = {(round(ss.scale[0], 6), round(ss.offset[0], 6), round(ss.offset[1], 6)): ss for ss in sets_of(blends)}
+all_sets = sets_of(blends) + sets_of(blends, side=True)
+check("one splat material per layer set (top) and per side set", len(splats) == len(all_sets)
+      and len(sets_of(blends)) >= 2 and len(sets_of(blends, side=True)) >= 4,
+      (len(splats), [ss.layers for ss in sets_of(blends)], len(sets_of(blends, side=True))))
+by_scale = {(round(ss.scale[0], 6), round(ss.scale[1], 6), round(ss.offset[0], 6), round(ss.offset[1], 6)): ss
+            for ss in all_sets}
 good = 0
 for cid, c in splats.items():
     m = c["members"]
     sc, off = m["ColorMapScale"]["value"], m["ColorMapOffset"]["value"]
-    ss = by_scale.get((round(sc["x"], 6), round(off["x"], 6), round(off["y"], 6)))
+    ss = by_scale.get((round(sc["x"], 6), round(sc["y"], 6), round(off["x"], 6), round(off["y"], 6)))
     ok = (ss is not None and m["ColorMapScale"]["$type"] == "float2"
           and tex_tag(m["ColorMap"]["targetId"]).endswith(":BC")
           and tex_tag(m["PackedHeightMap"]["targetId"]).endswith(":P")
@@ -282,13 +446,17 @@ renderers = comps("MeshRenderer")
 chunk_r = [c for c in renderers.values() if (WORLD.slots[c["slot"]]["tag"] or "").startswith("rb:chunk:")]
 lod_r = [c for c in renderers.values() if (WORLD.slots[c["slot"]]["tag"] or "").startswith("rb:lod:")]
 first = [c["members"]["Materials"]["elements"][0]["targetId"] for c in chunk_r]
-check("blended chunks' renderers use a splat material first", sum(x in splats for x in first) == len(blends),
-      (sum(x in splats for x in first), len(blends)))
+nb = len(blends)  # chunks with a top or side splat submesh: theirs comes first
+check("blended chunks' renderers use a splat material first", sum(x in splats for x in first) == nb,
+      (sum(x in splats for x in first), nb))
 lfirst = [c["members"]["Materials"]["elements"][0]["targetId"] for c in lod_r]
-check("their LOD renderers too", sum(x in splats for x in lfirst) == 2 * len(blends), sum(x in splats for x in lfirst))
-side = [e["targetId"] for c in chunk_r for e in c["members"]["Materials"]["elements"][1:]]
-check("steep faces use the layer materials", side and all(WORLD.comps[x]["type"].endswith("PBS_Metallic")
-                                                          for x in side))
+check("their LOD renderers too", sum(x in splats for x in lfirst) == 2 * nb, sum(x in splats for x in lfirst))
+nsub = sum(len(d) for d in blends.values())
+mats_r = [[e["targetId"] for e in c["members"]["Materials"]["elements"]] for c in chunk_r]
+used = sum(sum(x in splats for x in r) for r in mats_r)
+check("chunk renderers use one splat material per top and side submesh", used == nsub, (used, nsub))
+check("other steep faces use the layer materials", all(WORLD.comps[x]["type"].endswith("PBS_Metallic")
+                                                       for r in mats_r for x in r if x not in splats))
 
 n_imports = len(WORLD.imports)
 st = sync.sync(URL, None, log=lambda *x: None)
@@ -305,7 +473,8 @@ top = splat.top_triangles(a, tile)
 c = a.pos[a.tris].mean(axis=1)
 cx, cy = -c[:, 0], -c[:, 2]
 spot = None
-for k in np.flatnonzero(top & (np.abs(cx) < 28) & (np.abs(cy) < 28)):
+blended = np.isin(keys, top_keys(blends))  # a chunk already blended: the patch changes its maps, not its mesh
+for k in np.flatnonzero(top & blended & (np.abs(cx) < 28) & (np.abs(cy) < 28)):
     near = np.hypot(cx - cx[k], cy - cy[k]) < 2.5
     if top[near].all() and (own[near] != DIRT).any():
         spot = (float(np.round(cx[k] - 0.5) + 0.5), float(np.round(cy[k] - 0.5) + 0.5))
@@ -314,8 +483,16 @@ check("found flat ground to paint", spot is not None)
 add_brush(t, DIRT, "CIRCLE", spot, (0.4, 0.4, 1), exact=False)  # 1.6 m radius
 a2, own2, blends2 = plan(t)
 same_sets = [ss.layers for ss in sets_of(blends2)] == [ss.layers for ss in sets_of(blends)]
-moved = [k for k in set(blends) | set(blends2)
-         if (k in blends) != (k in blends2) or blends[k].layers != blends2[k].layers]  # chunks changing set
+
+
+def chunk_sets(b, k):
+    return {c: (v.layers, v.ident) for c, v in b.get(k, {}).items()}
+
+
+moved = [k for k in set(blends) | set(blends2) if chunk_sets(blends, k) != chunk_sets(blends2, k)]  # changing set
+check("the Dirt patch away from walls leaves the side sets alone",
+      [(v.ident, v.layers, v.chunks) for v in sets_of(blends, True)]
+      == [(v.ident, v.layers, v.chunks) for v in sets_of(blends2, True)])
 st = sync.sync(URL, None, log=lambda *x: None)
 kinds = [m["$type"] for m in WORLD.imports[n_imports:]]
 print("after a Dirt patch:", st, kinds, "chunks changing set:", moved)
@@ -323,10 +500,50 @@ check("a layer edit imports no mesh", "importMeshRawData" not in kinds and "mesh
 check("...only textures: the colour map(s)" + ("" if same_sets else " and the new sets' height maps"),
       set(kinds) == {"importTexture2DFile"} and 1 <= len(kinds) <= len(sets_of(blends2)) * (1 if same_sets else 2),
       kinds)
-check("...and updates the splat materials in place", len(comps("PBS_ColorSplatMetallic")) == len(sets_of(blends2))
+check("...and updates the splat materials in place", len(comps("PBS_ColorSplatMetallic"))
+      == len(sets_of(blends2)) + len(sets_of(blends2, True))
       and st.get("materials changed", 0) >= 1, st)
 check("...rebuilding only chunks whose layer set changed (their renderers; meshes are reused)",
       st.get("chunks sent", 0) == len(moved), (st.get("chunks sent", 0), moved))
+
+print("layer edit at a wall's top")
+# a Dirt patch on the ground right above a side-blended wall, in a top-blended chunk away from chunk borders: the
+# wall's side map changes (Dirt fades down it), the meshes don't
+B2 = splat.blender_corners(a2)
+keys2 = np.array([f"{i}_{j}" for i, j in zip(*convert.chunk_index(a2, 16.0))])
+top2 = splat.top_triangles(a2, tile)
+c2 = B2.mean(axis=1)
+inner = (np.abs(np.mod(c2[:, 0], 16.0) - 8.0) < 5.0) & (np.abs(np.mod(c2[:, 1], 16.0) - 8.0) < 5.0)
+corner_top = {}
+for k in np.flatnonzero(top2):
+    for p in B2[k]:
+        corner_top.setdefault(tuple(np.round(p, 4)), []).append(k)
+wall = None
+for k in np.flatnonzero((a2.tri_mat <= -2) & inner & np.isin(keys2, top_keys(blends2))):
+    p = B2[k][np.argmax(B2[k][:, 2])]
+    for tk in corner_top.get(tuple(np.round(p, 4)), []):
+        if abs(c2[tk, 2] - p[2]) < 0.05 and own2[tk] != DIRT and keys2[tk] == keys2[k]:
+            wall = (k, tk)
+            break
+    if wall:
+        break
+check("found a side-blended wall with ground above it", wall is not None)
+k, tk = wall
+code, wkey = int(a2.tri_mat[k]), keys2[k]
+add_brush(t, DIRT, "CIRCLE", (float(c2[tk, 0]), float(c2[tk, 1])), (0.3, 0.3, 1), exact=False)  # 1.2 m radius
+a3, own3, blends3 = plan(t)
+check("...Dirt joins that wall's side set", DIRT in blends3[wkey][code].layers
+      and DIRT not in blends2[wkey][code].layers, (blends2[wkey][code].layers, blends3[wkey][code].layers))
+n_imp = len(WORLD.imports)
+st = sync.sync(URL, None, log=lambda *x: None)
+kinds = [m["$type"] for m in WORLD.imports[n_imp:]]
+print("after a Dirt patch at a wall:", st, kinds)
+check("...the sync imports no mesh, only maps", kinds and set(kinds) == {"importTexture2DFile"}
+      and "meshes imported" not in st, kinds)
+n_imp = len(WORLD.imports)
+st = sync.sync(URL, None, log=lambda *x: None)
+check("...and a second sync sends nothing", len(WORLD.imports) == n_imp and "materials changed" not in st
+      and "chunks sent" not in st, st)
 
 print("blend off")
 s.blend = False

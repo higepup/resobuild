@@ -583,14 +583,14 @@ class Syncer:
     def _mats(self, obj, data, blend=None):
         """Material per submesh: the object's slot when it has one, else the evaluated mesh's own (merged scatter
         and other realized instances bring their materials with them). The blended top faces' submesh
-        (splat.SPLAT) gets the chunk's splat.SplatSet."""
+        (splat.SPLAT) and side submeshes (splat.side_code) get the chunk's splat.SplatSets ({code: set})."""
         if not data:
             return []
         slots = obj.material_slots
         out = []
         for i in data.material_indices:
-            if i == splat.SPLAT:
-                out.append(blend)
+            if i < 0:
+                out.append((blend or {}).get(i))
                 continue
             m = convert.slot_material(slots[i]) if 0 <= i < len(slots) else None
             if m is None and i < len(data.materials):
@@ -653,13 +653,16 @@ class Syncer:
             arrays = convert.mesh_arrays(obj, depsgraph, blendshapes=weights is not None)
         kind = "mesh" if collision_only else str(convert.setting(obj, "reso_collider", "none")).lower()
         chunked = arrays is not None and chunk > 0
-        # blended surface layers: top faces of each chunk get a splat material (marked SPLAT in tri_mat)
+        # blended surface layers: top faces of each chunk get a splat material (marked SPLAT in tri_mat), steep faces
+        # next to ground of another layer a side splat material per facing (marked splat.side_code(f))
         blends = {} if collision_only else splat.plan(obj, arrays, chunk if chunked else 0.0)
-        for ss in {id(v): v for v in blends.values()}.values():
+        for ss in {id(v): v for d in blends.values() for v in d.values()}.values():
             ss.mats = [convert.slot_material(obj.material_slots[i]) if i < len(obj.material_slots) else None
                        for i in ss.layers]
-            ss.name = f"{obj.name} blend " + " + ".join(m.name if m else "Default" for m in ss.mats)
-            mat_uids[ss] = f"{uid}b" + _h(list(ss.layers), [mat_uids.get(m, "default") for m in ss.mats])[:8]
+            ss.name = (f"{obj.name} blend " + (f"{ss.ident} " if ss.ident else "")
+                       + " + ".join(m.name if m else "Default" for m in ss.mats))
+            mat_uids[ss] = f"{uid}b" + _h(list(ss.layers), *([ss.ident] if ss.ident else []),
+                                          [mat_uids.get(m, "default") for m in ss.mats])[:8]
             self.material(ss, mat_uids[ss])  # created or updated in place even when no renderer is rebuilt
         data = convert.pack(arrays) if arrays is not None and not chunked else None
         if arrays is None or not arrays.shapes:

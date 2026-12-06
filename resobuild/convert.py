@@ -246,7 +246,9 @@ def pack(a: MeshArrays) -> MeshData:
     if a.uv is not None:
         parts.append(a.uv.astype("<f4").tobytes())
     submeshes, mat_idx = [], []
-    for m in np.unique(a.tri_mat):
+    # submesh order: material slots ascending, after any negative codes (blended terrains' splat submeshes,
+    # -1 first, then -2, -3, ...)
+    for m in sorted(np.unique(a.tri_mat).tolist(), key=lambda m: (m >= 0, abs(m))):
         t = a.tris[a.tri_mat == m]
         parts.append(t.astype("<i4").tobytes())
         submeshes.append({"$type": "triangles", "triangleCount": int(len(t))})
