@@ -338,22 +338,23 @@ at 0.06. Running it again replaces the layers it made.
 ## Blended surface layers
 
 Without blending every face shows one layer's material, so borders are 1-cell staircases. With **Blend Layers**
-(Width, Transition) sync draws the top faces of each chunk with Resonite's `PBS_ColorSplatMetallic`, which mixes
-4 albedo textures by a colour map (RGBA = weights of textures 0-3) and, with a packed height map and a small
-`HeightTransitionRange`, lets the brighter pixels of a layer win near a border: ragged, pixel-art borders. All of
+(Width, Transition) sync draws the top faces of each chunk, and the steep faces of its cliffs, with Resonite's
+`PBS_ColorSplatMetallic`, which mixes 4 albedo textures by a colour map (RGBA = weights of textures 0-3) and, with
+a packed height map and a small `HeightTransitionRange`, lets the brighter pixels of a layer win near a border: ragged, pixel-art borders. All of
 it is built in `splat.plan()` during sync, from the converted mesh (`MeshArrays`).
 
 - **Which faces.** Top faces are those whose UVs are the terrain modifier's top projection: `uv * Tile Size ==
   object (x, y)` at every corner (steep faces are projected along X or Y and fail this, so no face attribute or
-  angle test is needed). Steep faces keep their per-face materials. Needs the `ResoBuild Terrain` modifier
-  (for Tile Size) and two or more enabled layers; otherwise the terrain syncs as before.
+  angle test is needed). Steep faces get side maps (below). Needs the `ResoBuild Terrain` modifier (for Tile
+  Size) and two or more enabled layers; otherwise the terrain syncs as before.
 - **Layer map.** One cell per base-grid cell (origin and spacing from the base mesh, like `stack.grid_cell`).
-  Each triangle's material index goes to the cell under its centre (top faces win over steep ones in a cell; cells
-  with no face take the nearest cell's layer).
+  Each top triangle's material index goes to the cell under its centre; cells with no top face (under a cliff's
+  steep faces) take the nearest cell's layer.
 - **Blur.** One-hot per layer, then a separable box blur of half-width `Width / 2` cells (a straight border ramps
-  over Width metres; the bilinear sampling adds about one cell), renormalised at the terrain's edges so weights
-  still sum to 1. Weights are quantised to 8 bits with the rounding error put on the largest channel, so every
-  texel sums to exactly 255.
+  over Width metres; the bilinear sampling adds about one cell), over the cells holding a top face only
+  (`masked_blur`: blur(w * mask) / blur(mask)), so the ground keeps its own layer up to a cliff's edge instead of
+  fading into the cliff's layer. Renormalised at the terrain's edges, so weights still sum to 1. Weights are
+  quantised to 8 bits with the rounding error put on the largest channel, so every texel sums to exactly 255.
 - **Sets of 4.** Per chunk: blur its neighbourhood, take each present layer's peak (over its cells plus one ring,
   which bilinear sampling reaches) and total weight; layers with a peak above 0.01 count, the 4 with the most
   total weight are kept (ascending layer index = channels R, G, B, A). One layer only: the chunk keeps plain
@@ -386,11 +387,50 @@ it is built in `splat.plan()` during sync, from the converted mesh (`MeshArrays`
   map is empty (the height map's alpha is never 0) and nothing can show a null slot, which renders white.
   Albedo textures are the layers' own (shared with their `PBS_Metallic`); a layer with only a colour gets a 1x1
   white texture and `AlbedoColorN`. Metallic and Smoothness are 0.
-- **Submeshes.** `plan()` sets the blended top triangles' `tri_mat` to `splat.SPLAT` (-1), so `pack()` puts them
-  in submesh 0 and steep faces follow, one submesh per material. Sync maps -1 to the chunk's `SplatSet` (a
-  pseudo-material with its own uid in `mat_uids`). `chunk_lods` decimates with the materials as before, so every
-  LOD level has the same split. The mesh digest doesn't depend on which layer a top face has, so a layer edit
-  re-sends only the colour map (and rebuilds the renderers of chunks whose layer set changed).
+- **Side maps (steep faces).** A steep face's UVs are a side projection, `(y, z) / tile` for faces facing ±X
+  (`|nx| > |ny|`), `(x, z) / tile` for ±Y (`splat.side_axis` checks them like `top_triangles`), so its colour map
+  lives in that side plane: along-axis `a` (y or x) by height `z`. `splat.side_field()` builds it per facing
+  (+X, -X, +Y, -Y by the UV axis and the normal's sign: opposite walls would collide) and per **strip** (chunks
+  with the same chunk index along the facing's axis, which don't overlap in its plane):
+  - Texels: columns on the grid's cells along `a` (centres on cell centres), rows every `dz = cell / 2` with
+    centres at whole multiples of `dz`, so wall edges at whole heights (terrace steps) sit on texel centres and
+    bilinear sampling reproduces the fade exactly. Half-cell rows give the default 2 m fade 4 rows while keeping
+    maps small. Each steep triangle marks the texels whose centre it covers.
+  - Walls are connected steep faces of one facing. A wall's **top edge** / **foot** are its edges shared with
+    ground above / below it (ground: top faces, and the flat half of a steep quad, which has side UVs but lies
+    flat, taking the layer of the top face next to it). Per texel, the nearest top edge above in its wall and
+    column gives `d_top` and the layer above, the nearest foot below gives `d_foot` and the layer below. Weights:
+    `reach = min(Width, (d_top + d_foot) / 2)` (Width if only one exists), `top = 1 - d_top / reach`,
+    `foot = 1 - d_foot / reach` (clamped), the wall's own layer the rest. So ground layers spread down / up the
+    wall and fade into its own layer over Width, and a wall lower than twice Width still shows its own layer at
+    its middle. Distances are vertical.
+  - Texels off the walls (reached by bilinear sampling at a wall's border) take the mean of their covered left
+    and right neighbours (the next tooth of a diagonal wall), then the texel above or below, then the nearest.
+  - **Collisions**: two walls of one facing and strip at the same `a` and `z` but different depth share texels;
+    their weights are averaged (texels on a wall's top edge or foot, where the next terrace's wall starts at the
+    same height on the same ground, don't count). See the numbers below.
+  - Per chunk and facing, the 4 layers with the most weight on its texels (peak above 0.01) form its set; a single
+    layer (same layer above, below and on the wall) keeps the plain per-face materials. Chunks of a strip share one
+    set, map and material while their layers together fit in 4 (unused slots cost nothing); weight of a dropped
+    layer goes to the texel's strongest kept layer. Map crop: the members' texels plus one round.
+  - Mapping, with `(c0, r0)` the map's first column and row: `ColorMapScale = (tile / (w * cell), tile / (h *
+    dz))`, `ColorMapOffset = (-(a0 + c0 * cell) / (w * cell), -(r0 - 0.5) / h)`, `a0` the grid origin along `a`.
+  - Coarse LODs move wall vertices but keep each corner's UV, so they sample the same side map (a collapsed wall
+    shows the colours of where its corners came from).
+  - Numbers (Terraced Plateaus, Width 2, chunk 16 m): 64 m: 2 top sets and 15 side maps (one material and one
+    colour map each; height maps are shared by layer tuple), 51 of 53 chunk facings blended; 1956 wall texels,
+    148 (8%) shared by separate walls, 33 (1.7%) of them with weights differing by more than 0.1 (those show the
+    average). 256 m: 3 top sets, 64 side maps, 791 of 824 chunk facings; 7% shared, 1.7% differing; `plan()`
+    0.43 s. 1 km Mountains (`test_scale`, chunk 64 m): 79 side maps, 32 shared texels of 47054; `plan()` 2.0 s
+    (0.6 s without side maps).
+- **Submeshes.** `plan()` sets the blended top triangles' `tri_mat` to `splat.SPLAT` (-1) and the side-blended
+  steep triangles of each facing to `splat.side_code(f)` (-2 .. -5); `pack()` orders submeshes -1, -2, ... -5,
+  then material slots ascending, so the top splat comes first, then up to 4 side splats, then per-face materials.
+  Sync maps each negative code to the chunk's `SplatSet` (`{code: set}` per chunk; pseudo-materials with their own
+  uids in `mat_uids`, side sets also keyed by facing and strip). `chunk_lods` decimates with the materials as
+  before, so every LOD level has the same split. The mesh digest doesn't depend on which layer a top face or a
+  blended steep face has, so a layer edit re-sends only colour maps (and rebuilds the renderers of chunks whose
+  sets changed); it changes a mesh only when a chunk's top faces or a wall go from one layer to several (or back).
 - **Sync and change tracking.** The splat material is created or updated in place for every set of a converted
   terrain, even when no renderer is rebuilt. Colour and height maps are PNGs in the temp folder, content-addressed
   like other textures. The object's settings fingerprint includes Blend, Width, Transition and the digests of its
@@ -399,10 +439,15 @@ it is built in `splat.plan()` during sync, from the converted mesh (`MeshArrays`
 - **Viewport preview.** Blender can't show the shader, so `splat.refresh_preview()` gives each material slot an
   **object-linked** preview material (`RB Blend: <object> <n>`, with an `rb_preview_of` pointer to the layer
   material): the mesh keeps the layer materials, face indices and scatter are untouched, and sync maps preview
-  materials back (`convert.slot_material`). Each preview shows its own layer on steep faces (normal test against
-  Cliff Angle) and, on top faces, a node group mixing every layer (no limit of 4) by channel-packed weight images
-  (`.RB blend <object> <n>`, same blur) and height images (`.RB height <image>`), with the shader's height blend
-  (weight * height with the same floor, transition from Transition, zero-weight layers never show). It is
+  materials back (`convert.slot_material`). Each preview uses a node group mixing every layer (no limit of 4) by
+  channel-packed weight images and height images (`.RB height <image>`), with the shader's height blend (weight *
+  height with the same floor, transition from Transition, zero-weight layers never show). The weights come from
+  `preview_fields()`, the same code as sync run on the evaluated mesh: top faces (normal within Cliff Angle of up)
+  read `.RB blend <object> <n>`; steep faces read their facing's atlas `.RB side <facing> <object> <n>` (by the
+  normal: `|nx| > |ny|` faces X, sign by the normal), whose strips are stacked vertically: the shader finds the
+  strip from the object position (`floor(-x / chunk)` or `floor(-y / chunk)`, like `convert.chunk_index`) and
+  adds its row shift. Differences from Resonite: a strip is chosen per pixel rather than per triangle (the same
+  on grid-aligned chunks), all layers rather than each set's 4, and a face no map covers shows its own layer. It is
   refreshed from a timer after surface rebuilds, Blend setting changes and terrain geometry updates (the
   depsgraph handler), skipped while in Edit/Sculpt mode, and never in background mode (scripts call it). Turning
   Blend off restores data-linked slots.
