@@ -72,7 +72,11 @@ class BakedMaterial:
 
 def point_filter(mat, obj) -> bool:
     """Whether the baked maps are point filtered on this material: like its own texture, or for a material without
-    one, like the first textured material on the object."""
+    one, like the first textured material on the object; unless the bake has one filter for all (`reso_light_filter`)."""
+    found = images(obj, mat)
+    fixed = convert.setting(found[0], "reso_light_filter", "FOLLOW") if found else "FOLLOW"
+    if fixed != "FOLLOW":
+        return fixed == "CLOSEST"
     for m in [mat, *map(convert.slot_material, obj.material_slots)]:
         info = convert.material_info(m)
         if info.image:
@@ -406,6 +410,15 @@ def clear(obj):
     """Forget an object's baked light (its UVs stay)."""
     old = _all_images(obj)
     _assign_images(obj, None, None)
+    _drop_unused(old)
+
+
+def remove_occlusion(obj):
+    """Drop an object's occlusion maps and keep its light."""
+    old = {convert.setting(obj, "reso_lightmap_ao", None), *(i.ao for i in getattr(obj, "reso_lightmaps", ()))} - {None}
+    _set(obj, "reso_lightmap_ao", None)
+    for i in getattr(obj, "reso_lightmaps", ()):
+        i.ao = None
     _drop_unused(old)
 
 
@@ -802,10 +815,12 @@ def bake(context, objs, size=2048, samples=128, sky=False, ao=True, ao_distance=
     prev = convert.setting(objs[0], "reso_lightmap", None) if len(uids) == 1 else None
     uid = prev["rb_light_uid"] if prev else uuid.uuid4().hex[:8]
     strength = float(convert.setting(prev, "reso_light_strength", 1.0)) if prev else 1.0
+    filtering = convert.setting(prev, "reso_light_filter", "FOLLOW") if prev else "FOLLOW"
     made = {}
     for k in keys:
         name = objs[0].name if k is ANY else k.name if k else "Default"
         img = _store(f"RB Light {name}", srgb8(emit[k] / peak), uid, peak, strength)
+        _set(img, "reso_light_filter", filtering)
         img["rb_light_live"] = sorted(o.name for o in live)
         made[k] = img, _store(f"RB AO {name}", srgb8(occlusion[k]), uid) if ao else None
     for o in objs:
@@ -834,13 +849,14 @@ def _layout(scene) -> str:
     return "MATERIAL" if scene.reso_light_layout == "TEXTURE" and scene.reso_light_split else scene.reso_light_layout
 
 
-def _same_strength(img, context):
-    """The maps of one bake (one per material) keep one Strength."""
+def _same_settings(img, context):
+    """The maps of one bake (one per material) keep one Strength and Filter."""
     uid = img.get("rb_light_uid")
     for other in bpy.data.images if uid else ():
-        if other != img and other.get("rb_light_peak") and other.get("rb_light_uid") == uid \
-                and other.reso_light_strength != img.reso_light_strength:
-            other.reso_light_strength = img.reso_light_strength
+        if other != img and other.get("rb_light_peak") and other.get("rb_light_uid") == uid:
+            for name in ("reso_light_strength", "reso_light_filter"):
+                if getattr(other, name) != getattr(img, name):
+                    setattr(other, name, getattr(img, name))
 
 
 def _targets(context):
@@ -955,6 +971,7 @@ class RESOBUILD_PT_light(bpy.types.Panel):
             box = layout.box()
             box.prop(obj, "reso_lightmap_on")
             box.prop(obj.reso_lightmap, "reso_light_strength")
+            box.prop(obj.reso_lightmap, "reso_light_filter")
             if sorted(o.name for o in live_lamps(s)) != list(obj.reso_lightmap.get("rb_light_live") or ()):
                 box.label(text="Live lamps changed: bake again", icon="ERROR")
             mats = [m for m in dict.fromkeys(map(convert.slot_material, obj.material_slots)) if m]
@@ -991,7 +1008,7 @@ def register():
     prop(T.Object, "reso_lightmap_on", P.BoolProperty(
         name="Use Baked Light", default=True, description="Send this object with its baked light"))
     prop(T.Image, "reso_light_strength", P.FloatProperty(
-        name="Strength", default=1.0, min=0.0, soft_max=4.0, update=_same_strength,
+        name="Strength", default=1.0, min=0.0, soft_max=4.0, update=_same_settings,
         description="Brightness of the baked light in Resonite, for every object sharing this map. No new bake needed"))
     prop(T.Material, "reso_light_react", P.EnumProperty(
         name="Real Lights", default="AUTO", items=[
@@ -1005,6 +1022,12 @@ def register():
             ("TEXTURE", "Same as Texture", "The texture UVs' own layout, so light pixels line up with texture pixels. "
                                            "Faces that share texture space get their own copy of it")],
         description="How the light is laid out in its map"))
+    prop(T.Image, "reso_light_filter", P.EnumProperty(
+        name="Filter", default="FOLLOW", update=_same_settings, items=[
+            ("FOLLOW", "Like the Texture", "Closest or Linear like each material's own texture. A map shared by both "
+                                           "kinds is sent twice"),
+            ("LINEAR", "Linear", "Smooth on every material"), ("CLOSEST", "Closest", "Hard pixels on every material")],
+        description="Filtering of the baked maps in Resonite. No new bake needed"))
     prop(T.Scene, "reso_light_split", P.BoolProperty(
         name="One Map per Material", default=False,
         description="Give every material its own light map, laid out like its texture (with extra copies beside it where "

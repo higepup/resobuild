@@ -19,6 +19,8 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `lightbake.py`: baked lighting (lightmap UVs, Cycles bake, baked materials).
   - `lightlayout.py`: lightmap UVs in the textures' layout. No Blender imports.
   - `lamps.py`: lamps as Resonite lights.
+  - `diagnostics.py`: texture, mesh and light statistics from a dry run of the sync.
+  - `optimize.py`: suggestions from those statistics, with the buttons that apply them.
   - `viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
   - `__init__.py`: add-on registration, properties, operators, sidebar panel, auto-sync.
 - `tools/`: test scripts, `fakeworld.py` (an in-memory Resonite world for sync tests that don't need Resonite),
@@ -78,6 +80,7 @@ They leave their scene in the world to look at.
 | `test_pan.py` | no | no | Scrolling textures: the Blender preview moves like Panner2D's formula (wrapping, ping-pong, negative speeds), its nodes come and go cleanly, playback isn't seen as an edit; against the fake world the Panner2D targets the material's `TextureOffset`, is updated in place, repaired, removed with the offset reset, and follows a lit/unlit flip. |
 | `test_lightbake.py` | no | no | Baked lighting: lightmap UVs without overlaps and at the density reported, 8 UV maps, a small CPU bake (brightness, colour, what is left out, nothing left behind), and against the fake world the materials, second UV channel, Strength, re-bakes, chunks and switching it off. About 80 s. |
 | `test_lamps.py` | no | no | Against the fake world: the texture layout (pixels line up, stacked, tiled and mirrored faces, too little space, one map per material), lamps as lights (type, direction, brightness, edits), Live and Avatars and Props with small bakes. |
+| `test_diagnostics.py` | no | no | Diagnostics: texture sizes and formats, totals for all or selected objects, every suggestion and its button, the panel, and the same counts of meshes, textures, draw calls and colliders as a sync to the fake world. |
 | `test_material_settings.py` | no | no | The Unlit / Cutout / Transparent / Scroll buttons set every material of the selected objects (a blended terrain's layer materials, not its previews), Scroll only where there is an image, each keeping its own values unless one's are copied to all; the panel lists every material with its own toggles. |
 | `test_viz.py` | no | no | Layer snapshots, thumbnails, thumbnails following layer edits without a Generate, Preview Up To Layer, every overlay channel's values, chunk channel matches sync's chunks, overlay never changes the mesh. |
 | `test_viz_persist.py` | no | no | Tiling settings in the stack panel, one chunk for unchunked objects, snapshots and thumbnails surviving a rename, save + reopen and a duplicate. |
@@ -109,6 +112,7 @@ blender -b --factory-startup --python tools/test_pixel_setup.py
 blender -b --factory-startup --python tools/test_pan.py
 blender -b --factory-startup --python tools/test_lightbake.py
 blender -b --factory-startup --python tools/test_lamps.py
+blender -b --factory-startup --python tools/test_diagnostics.py
 blender -b --factory-startup --python tools/test_material_settings.py
 blender -b --factory-startup --python tools/test_viz.py
 blender -b --factory-startup --python tools/test_viz_persist.py [-- --blend PATH]
