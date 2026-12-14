@@ -23,6 +23,8 @@ from mathutils import Matrix
 C = Matrix(((-1, 0, 0), (0, 0, 1), (0, -1, 0))).to_4x4()
 C_INV = C.transposed()
 
+LIGHTMAP_UV = "RB Lightmap"  # UV map of baked light (lightbake.py), sent as the second UV channel
+
 
 def setting(idblock, name: str, default):
     """Add-on property when the add-on is registered, else a plain custom property (headless scripts)."""
@@ -69,11 +71,12 @@ class MeshArrays:
     materials: list = field(default_factory=list)  # evaluated mesh materials by slot index (realized instances
     #                                                bring their own, e.g. merged scatter)
     shapes: list = field(default_factory=list)     # blendshapes: (name, (n,3) position deltas), one frame each
+    uv2: np.ndarray | None = None                  # second UV channel: the lightmap (only with uv)
 
 
 # ------------------------------------------------------------------------------------------- shape keys
 # While shape keys are being measured, ResoBuild itself changes their values; change tracking and auto-sync
-# ignore the depsgraph updates that causes.
+# ignore the depsgraph updates that causes. Light baking (lightbake.py) sets it too, for its temporary objects.
 measuring_shapes = False
 
 
@@ -148,25 +151,36 @@ def _shape_deltas(obj, keys):
     return deltas
 
 
-def mesh_arrays(obj, depsgraph, blendshapes: bool = False) -> MeshArrays | None:
+def base_uv_layer(me):
+    """The UV map textures use: the active one, but never the lightmap. Geometry Nodes UVs (a stored FLOAT2 corner
+    attribute) show up as a UV map without being active."""
+    active = me.uv_layers.active
+    if active is not None and active.name != LIGHTMAP_UV:
+        return active
+    return next((u for u in me.uv_layers if u.name != LIGHTMAP_UV), None)
+
+
+def mesh_arrays(obj, depsgraph, blendshapes: bool = False, lightmap: bool = False) -> MeshArrays | None:
     """Evaluated mesh (modifiers applied) in object space. Vertices are split wherever the corner normal,
     UV or colour differs, so flat shading and UV seams come out as in Blender.
 
     With ``blendshapes``, an object with shape keys comes out as its mesh with every key at 0 (positions,
     normals and all) plus one blendshape per key: its offset at value 1. Resonite then applies the weights.
     Otherwise, or when a modifier changes the topology with a shape, shape keys are baked in at their current
-    values."""
+    values.
+
+    With ``lightmap``, the lightmap UV map comes along as the second UV channel."""
     keys = shape_keys(obj) if blendshapes else []
     if keys:
         with _keys_at_zero(obj, keys):
             deltas = _shape_deltas(obj, keys)
             if deltas is not None:
-                return _mesh_arrays(obj, bpy.context.evaluated_depsgraph_get(), [kb.name for kb in keys], deltas)
+                return _mesh_arrays(obj, bpy.context.evaluated_depsgraph_get(), [kb.name for kb in keys], deltas, lightmap)
         depsgraph = bpy.context.evaluated_depsgraph_get()
-    return _mesh_arrays(obj, depsgraph, [], [])
+    return _mesh_arrays(obj, depsgraph, [], [], lightmap)
 
 
-def _mesh_arrays(obj, depsgraph, names, deltas):
+def _mesh_arrays(obj, depsgraph, names, deltas, lightmap=False):
     eval_obj = obj.evaluated_get(depsgraph)
     me = eval_obj.to_mesh()
     try:
@@ -185,12 +199,14 @@ def _mesh_arrays(obj, depsgraph, names, deltas):
         me.corner_normals.foreach_get("vector", nrm)
         cols.append(nrm.reshape(-1, 3))
 
-        # Geometry Nodes UVs (a stored FLOAT2 corner attribute) show up as a UV map without being active
-        uv_layer = me.uv_layers.active or (me.uv_layers[0] if len(me.uv_layers) else None)
-        has_uv = uv_layer is not None
-        if has_uv:
-            uv = np.empty(nl * 2, np.float32)
-            uv_layer.data.foreach_get("uv", uv)
+        light_layer = me.uv_layers.get(LIGHTMAP_UV) if lightmap else None
+        uv_layer = base_uv_layer(me)
+        has_uv2 = light_layer is not None
+        has_uv = uv_layer is not None or has_uv2  # the lightmap is always the second channel
+        for layer in [uv_layer] * has_uv + [light_layer] * has_uv2:
+            uv = np.zeros(nl * 2, np.float32)
+            if layer is not None:
+                layer.data.foreach_get("uv", uv)
             cols.append(uv.reshape(-1, 2))
 
         ca = me.color_attributes.active_color
@@ -226,14 +242,16 @@ def _mesh_arrays(obj, depsgraph, names, deltas):
     tris = loop_to_vtx[tri_loops].reshape(-1, 3)[:, [0, 2, 1]]  # reversed winding (mirror)
 
     k = 6
-    uvs = None
+    uvs = uv2 = None
     if has_uv:
         uvs, k = uniq[:, 6:8], 8
+    if has_uv2:
+        uv2, k = uniq[:, 8:10], 10
     col = uniq[:, k:k + 4] if has_col else None
     k += 4 if has_col else 0
     deltas = [(name, to_reso_points(uniq[:, k + 3 * i:k + 3 * i + 3])) for i, name in enumerate(shapes)]
     return MeshArrays(pos=to_reso_points(uniq[:, 0:3]), nor=to_reso_points(uniq[:, 3:6]), uv=uvs,
-                      col=col, tris=tris, tri_mat=tri_mat, materials=materials, shapes=deltas)
+                      col=col, tris=tris, tri_mat=tri_mat, materials=materials, shapes=deltas, uv2=uv2)
 
 
 def pack(a: MeshArrays) -> MeshData:
@@ -245,6 +263,8 @@ def pack(a: MeshArrays) -> MeshData:
         parts.append(a.col.astype("<f4").tobytes())
     if a.uv is not None:
         parts.append(a.uv.astype("<f4").tobytes())
+    if a.uv2 is not None:
+        parts.append(a.uv2.astype("<f4").tobytes())
     submeshes, mat_idx = [], []
     # submesh order: material slots ascending, after any negative codes (blended terrains' splat submeshes,
     # -1 first, then -2, -3, ...)
@@ -258,7 +278,7 @@ def pack(a: MeshArrays) -> MeshData:
     payload = b"".join(parts)
     header = {"vertexCount": int(len(a.pos)), "hasNormals": True, "hasTangents": False,
               "hasColors": a.col is not None, "boneWeightCount": 0,
-              "uvChannelDimensions": [2] if a.uv is not None else [],
+              "uvChannelDimensions": [2] * ((a.uv is not None) + (a.uv2 is not None)),
               "submeshes": submeshes,
               "blendshapes": [{"name": name, "hasNormalDeltas": False, "hasTangentDeltas": False,
                                "frames": [{"position": 1.0}]} for name, _ in a.shapes],
@@ -301,7 +321,7 @@ def split(a: MeshArrays, size: float) -> dict[str, MeshArrays]:
         out[f"{i}_{j}"] = MeshArrays(
             pos=a.pos[verts], nor=a.nor[verts], uv=None if a.uv is None else a.uv[verts],
             col=None if a.col is None else a.col[verts], tris=remap.reshape(-1, 3).astype(np.int32),
-            tri_mat=a.tri_mat[sel], materials=a.materials)
+            tri_mat=a.tri_mat[sel], materials=a.materials, uv2=None if a.uv2 is None else a.uv2[verts])
     return out
 
 
@@ -361,6 +381,8 @@ def decimate(a: MeshArrays, q: float, keep_border: bool = False, plan: bool = Fa
     corners = [p.reshape(-1, 3), np.repeat(n, 3, axis=0)]
     if a.uv is not None:
         corners.append(a.uv[tris_old].reshape(-1, 2))
+    if a.uv2 is not None:
+        corners.append(a.uv2[tris_old].reshape(-1, 2))
     if a.col is not None:
         corners.append(a.col[tris_old].reshape(-1, 4))
     flat = np.concatenate(corners, axis=1).astype(np.float32)
@@ -369,13 +391,15 @@ def decimate(a: MeshArrays, q: float, keep_border: bool = False, plan: bool = Fa
                           tris=np.zeros((0, 3), np.int32), tri_mat=np.zeros(0, np.int32), materials=a.materials)
     uniq, inv = unique_rows(flat)
     k = 6
-    uv = col = None
+    uv = uv2 = col = None
     if a.uv is not None:
         uv, k = uniq[:, 6:8], 8
+    if a.uv2 is not None:
+        uv2, k = uniq[:, 8:10], 10
     if a.col is not None:
         col = uniq[:, k:k + 4]
     return MeshArrays(pos=uniq[:, 0:3], nor=uniq[:, 3:6], uv=uv, col=col,
-                      tris=inv.reshape(-1, 3).astype(np.int32), tri_mat=tri_mat, materials=a.materials)
+                      tris=inv.reshape(-1, 3).astype(np.int32), tri_mat=tri_mat, materials=a.materials, uv2=uv2)
 
 
 def lod_grid(chunk: float, level: int) -> float:

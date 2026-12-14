@@ -4,12 +4,14 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
 
   ResoBuild: <collection>          tag rb:root
     Assets                         tag rb:assets
-      Textures/<image>             tag rb:tex:<content hash>:<P|B>   StaticTexture2D
-      Materials/<material>         tag rb:mat:<material uid>:<hash>  PBS_Metallic / UnlitMaterial
+      Textures/<image>             tag rb:tex:<content hash>:<P|B>[C][Z]  StaticTexture2D
+      Materials/<material>         tag rb:mat:<material uid>:<hash>  PBS_Metallic / UnlitMaterial /
+                                                                     PBS_MultiUV_Metallic (baked light)
         Scroll                     tag rb:pan:<settings hash>        Panner2D driving its TextureOffset
       Meshes/<object>              tag rb:mesh:<mesh hash>           StaticMesh
     <object>                       tag rb:obj:<object uid>:<hash>    MeshRenderer (SkinnedMeshRenderer with
                                                                      blendshapes), colliders
+        Light                      tag rb:light:<settings hash>      Light (lamps that are live)
       <child object> ...
 
 - Each sync compares Blender with those tags: a moved/renamed/hidden object is a slot update; an object's
@@ -38,8 +40,8 @@ import uuid
 
 import bpy
 
-from . import convert, pan as pan_mod, scatter, splat
-from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, ref, uri
+from . import convert, lamps, lightbake, pan as pan_mod, scatter, splat
+from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, i as i32, ref, uri
 
 MANAGED = ("MeshRenderer", "SkinnedMeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
 LOD_SCREEN = (0.3, 0.1)  # screen-height fractions where LOD0 -> LOD1 and LOD1 -> LOD2 switch
@@ -269,7 +271,7 @@ class Syncer:
         self.pending_textures: list[tuple[str, dict]] = []
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
                                      "chunks sent", "instances sent", "meshes imported", "textures imported", "textures fixed",
-                                     "materials changed", "reused", "weights updated")}
+                                     "materials changed", "reused", "weights updated", "lights changed")}
         self.cache: dict | None = None   # uid -> entry from the last sync of this collection (None: no reuse)
         self.new_cache: dict = {}
         self.dirty: set = set()
@@ -376,10 +378,12 @@ class Syncer:
     def texture(self, img, point: bool) -> str:
         return self.texture_file(convert.image_file(img), img.name, point)
 
-    def texture_file(self, path: str, name: str, point: bool, clamp: bool = False) -> str:
+    def texture_file(self, path: str, name: str, point: bool, clamp: bool = False, compress: bool = False) -> str:
         """StaticTexture2D component id for a PNG/JPG file (content-addressed: imported once). clamp: the edges
-        don't wrap (blend colour maps); uncompressed when point filtered (pixel art) or clamped (weights)."""
-        tag = f"rb:tex:{_file_hash(path)}:{'P' if point else 'B'}{'C' if clamp else ''}"
+        don't wrap (blend colour maps); uncompressed when point filtered (pixel art) or clamped (weights), unless compress
+        is set (large baked maps)."""
+        raw = (point or clamp) and not compress
+        tag = f"rb:tex:{_file_hash(path)}:{'P' if point else 'B'}{'C' if clamp else ''}{'Z' if point and compress else ''}"
         self.used.add(tag)
         if self._cur_textures is not None:
             self._cur_textures.add(tag)
@@ -390,10 +394,10 @@ class Syncer:
         members = self._filter("StaticTexture2D", {
             "URL": uri(""),  # filled in by flush() once the import returns
             "FilterMode": enum_n("Point" if point else "Bilinear", "TextureFilterMode"),
-            "Uncompressed": b(point or clamp),  # block compression smears pixel art and weight maps
+            "Uncompressed": b(raw),  # block compression smears pixel art and weight maps
             # load those straight from the file: Resonite now and then (a few % of imports) fails to make the
             # converted variant and remembers that for the session; a missing weight map blends all layers evenly
-            "DirectLoad": b(point or clamp),
+            "DirectLoad": b(raw),
             "WrapModeU": wrap,
             "WrapModeV": wrap,
         })
@@ -405,13 +409,16 @@ class Syncer:
 
     def material(self, mat, uid: str) -> str:
         """Material component id; created, updated in place, or replaced when unlit/lit flips. `mat` is a Blender
-        material (None: the default one) or a splat.SplatSet (a terrain's blended layers)."""
+        material (None: the default one), a splat.SplatSet (a terrain's blended layers) or a
+        lightbake.BakedMaterial (a material with baked light)."""
         if uid in self.mat_done:
             return self.mat_done[uid]
         pan = offset_id = None
         if isinstance(mat, splat.SplatSet):
             type_name, members, digest = self._splat_members(mat)
             name = mat.name
+        elif isinstance(mat, lightbake.BakedMaterial):
+            type_name, members, digest, name = self._baked_members(mat)
         else:
             info = convert.material_info(mat)
             name = info.name
@@ -516,6 +523,70 @@ class Syncer:
             members[f"Smoothness{k}"] = f(0.0)
             desc.append([col, tex and self._tex_tag_of(tex)])
         return "PBS_ColorSplatMetallic", members, _h("PBS_ColorSplatMetallic", desc)
+
+    def _baked_members(self, bm: "lightbake.BakedMaterial"):
+        """PBS_MultiUV_Metallic (or _Specular, for baked light only) members for a material with baked light: albedo on the first UV channel, the baked
+        emission and occlusion maps on the second; plus a digest and the slot name."""
+        info = convert.material_info(bm.mat)
+        tex = self.texture(info.image, info.point_filter) if info.image else None
+
+        def baked(img):
+            # small maps go uncompressed with DirectLoad (see texture_file); a 4096 one would take 85 MB of VRAM
+            small = img.size[0] <= 1024
+            return self.texture_file(lightbake.image_file(img), img.name, point=bm.point, clamp=small, compress=not small)
+
+        light, ao = baked(bm.light), baked(bm.ao) if bm.ao else None
+        gain = lightbake.emission_gain(bm.light)
+        members = {"AlbedoColor": colorx(*info.color), "AlbedoTexture": ref(tex), "AlbedoUV": i32(0),
+                   "Smoothness": f(0.0), "Metallic": f(0.0),
+                   "EmissiveColor": colorx(gain, gain, gain, profile="Linear"), "EmissiveMap": ref(light),
+                   "EmissionMapUV": i32(1), "OcclusionMap": ref(ao), "OcclusionMapUV": i32(1),
+                   "AlphaHandling": enum("AlphaClip" if info.alpha_clip else "Opaque", "AlphaHandling"),
+                   "AlphaClip": f(0.5)}
+        type_name = "PBS_MultiUV_Metallic"
+        if bm.only:  # nothing but the baked light: no diffuse and no specular for real lights to show on
+            type_name = "PBS_MultiUV_Specular"
+            for k in ("Smoothness", "Metallic"):
+                del members[k]
+            members["AlbedoColor"] = colorx(0.0, 0.0, 0.0, info.color[3])
+            members["SpecularColor"] = colorx(0.0, 0.0, 0.0, 0.0)
+        digest = _h(type_name, info.color, info.alpha_clip, tex and self._tex_tag_of(tex),
+                    self._tex_tag_of(light), ao and self._tex_tag_of(ao), round(gain, 6))
+        return type_name, members, digest, f"{info.name} (baked light)"
+
+    def _baked(self, mat, obj, mat_uids, only=False):
+        """The baked-light version of a material on an object (the material itself if it has none), sent or updated
+        in place. only: the version that ignores real lights."""
+        found = lightbake.images(obj, mat)
+        if found is None or not lightbake.material_bakes(mat):
+            return mat
+        key = (mat, found[0]["rb_light_uid"], found[1] is not None, only)
+        if key not in self.baked:
+            bm = self.baked[key] = lightbake.BakedMaterial(
+                mat, *found, lightbake.point_filter(mat, obj), only)
+            mat_uids[bm] = lightbake.uid_for(mat_uids.get(mat, "default"), bm)
+            self.material(bm, mat_uids[bm])
+        return self.baked[key]
+
+    def _lamp(self, obj, sid, slot):
+        """Create, replace or remove a lamp's Resonite light, on a tagged child slot that turns it: Blender's lamps
+        shine along -Z, which is down here, Resonite's along +Z. Returns whether something changed."""
+        old = next((c for c in (slot or {}).get("children") or [] if _tag(c).startswith("rb:light:")), None)
+        spec = lamps.live_light(obj)
+        tag = f"rb:light:{_h(spec)}" if spec else None
+        if (_tag(old) if old else None) == tag:
+            return False
+        if old:
+            self.q.remove_slot(old["id"])
+        if spec:
+            r = 0.5 ** 0.5
+            lid = self.q.add_slot(sid, "Light", rotation=(r, 0.0, 0.0, r), tag=tag)
+            self.add(lid, "Light", {
+                "LightType": enum(spec["type"], "LightType"), "Intensity": f(spec["intensity"]),
+                "Color": colorx(*spec["colour"]), "Range": f(spec["range"]), "SpotAngle": f(spec["angle"]),
+                "ShadowType": enum("Soft" if spec["shadows"] else "None", "ShadowType")})
+        self.stats["lights changed"] += 1
+        return True
 
     def _white(self) -> str:
         """A 1x1 white texture, for blended layers whose material has a colour but no image."""
@@ -640,10 +711,11 @@ class Syncer:
             return mr
         return self.add(sid, type_name, {**members, "Materials": _ref_list(targets)})
 
-    def _mats(self, obj, data, blend=None):
+    def _mats(self, obj, data, blend=None, mat_uids=None):
         """Material per submesh: the object's slot when it has one, else the evaluated mesh's own (merged scatter
         and other realized instances bring their materials with them). The blended top faces' submesh
-        (splat.SPLAT) and side submeshes (splat.side_code) get the chunk's splat.SplatSets ({code: set})."""
+        (splat.SPLAT) and side submeshes (splat.side_code) get the chunk's splat.SplatSets ({code: set}). With
+        mat_uids, an object with baked light gets the baked versions of its materials."""
         if not data:
             return []
         slots = obj.material_slots
@@ -652,10 +724,12 @@ class Syncer:
             if i < 0:
                 out.append((blend or {}).get(i))
                 continue
+            only = mat_uids is not None and i >= lightbake.ONLY
+            i -= lightbake.ONLY if only else 0
             m = convert.slot_material(slots[i]) if 0 <= i < len(slots) else None
             if m is None and i < len(data.materials):
                 m = data.materials[i]
-            out.append(m)
+            out.append(self._baked(m, obj, mat_uids, only) if mat_uids is not None else m)
         return out
 
     def _stale(self, mats, mat_uids, data):
@@ -680,6 +754,22 @@ class Syncer:
         if settings[-1] is not None:  # blended layers: their materials' content goes into the splat materials
             settings.append([self.mat_digest.get(mat_uids.get(convert.slot_material(s), "default"))
                              for s in obj.material_slots])
+        baked = not collision_only and lightbake.images(obj) is not None
+        if baked:  # before the reuse check: their materials follow edits to the originals even when nothing is rebuilt
+            for m in {convert.slot_material(s) for s in obj.material_slots}:
+                maps = lightbake.images(obj, m)
+                for only in (False, True) if maps else ():
+                    bm = lightbake.BakedMaterial(m, *maps, only=only)
+                    u = lightbake.uid_for(mat_uids.get(m, "default"), bm)
+                    if u in self.materials:  # in the world; whether something still uses it shows below
+                        was_used = f"rb:mat:{u}" in self.used
+                        self._baked(m, obj, mat_uids, only)
+                        if not was_used:
+                            self.used.discard(f"rb:mat:{u}")
+            if self.avatar_lamps:  # which faces ignore real lights depends on where those lamps are
+                settings.append([[lamps.live_light(o)["type"], [round(v, 4) for r in
+                                 obj.matrix_world.inverted_safe() @ o.matrix_world for v in r]]
+                                 for o in lamps.reaching(self.avatar_lamps, obj)])
         slot = self.objects.get(uid)
         entry = self.cache.get(uid) if self.cache is not None else None
         if (entry is not None and not force and uid not in self.dirty and entry["settings"] == settings
@@ -690,6 +780,7 @@ class Syncer:
                 and not any(u in self.mats_replaced for u in entry["mat_uids"])):
             sid = slot["id"]
             changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id)
+            self._lamp(obj, sid, slot)
             if changes:
                 self.q.update_slot(sid, **changes)
                 self.stats["updated"] += 1
@@ -710,7 +801,9 @@ class Syncer:
 
         arrays = None
         if obj.type in ("MESH", "CURVE", "SURFACE", "META", "FONT"):
-            arrays = convert.mesh_arrays(obj, depsgraph, blendshapes=weights is not None)
+            arrays = convert.mesh_arrays(obj, depsgraph, blendshapes=weights is not None, lightmap=baked)
+        if baked and arrays is not None:
+            arrays.tri_mat = lightbake.mark_baked_only(obj, arrays, self.avatar_lamps)
         kind = "mesh" if collision_only else str(convert.setting(obj, "reso_collider", "none")).lower()
         chunked = arrays is not None and chunk > 0
         # blended surface layers: top faces of each chunk get a splat material (marked SPLAT in tri_mat), steep faces
@@ -727,7 +820,8 @@ class Syncer:
         data = convert.pack(arrays) if arrays is not None and not chunked else None
         if arrays is None or not arrays.shapes:
             weights = None  # no blendshapes after all (e.g. a modifier changes the topology): baked
-        mats = self._mats(obj, data, blends.get(""))
+        baked_uids = mat_uids if baked else None
+        mats = self._mats(obj, data, blends.get(""), baked_uids)
         mesh_tag = f"rb:mesh:{data.digest[:16]}" if data else None
         box = self._box(obj) if kind == "box" else None
         config = _h(mesh_tag, [mat_uids.get(m, "default") for m in mats], collision_only, kind, box,
@@ -753,6 +847,7 @@ class Syncer:
             elif not rebuild:
                 self.stats["unchanged"] += 1
 
+        self._lamp(obj, sid, slot)
         if data:
             self.mesh(data, obj.name)  # mark the content-addressed mesh used even when nothing changed
         if rebuild:
@@ -772,8 +867,8 @@ class Syncer:
         pieces = {k: convert.pack(v) for k, v in pieces.items()}
         lod_pieces = [{k: convert.pack(v) for k, v in lp.items()} for lp in lod_pieces]
         for key, piece in pieces.items():
-            cmats = self._mats(obj, piece, blends.get(key))
-            lods = [(lp[key], self._mats(obj, lp[key], blends.get(key))) for lp in lod_pieces if key in lp]
+            cmats = self._mats(obj, piece, blends.get(key), baked_uids)
+            lods = [(lp[key], self._mats(obj, lp[key], blends.get(key), baked_uids)) for lp in lod_pieces if key in lp]
             ctag = f"rb:chunk:{key}:" + _h(piece.digest[:16], [mat_uids.get(m, "default") for m in cmats],
                                           collision_only, kind, [d.digest[:16] for d, _ in lods], cull,
                                           [[mat_uids.get(m, "default") for m in lm] for _, lm in lods])
@@ -854,7 +949,7 @@ class Syncer:
                 float(convert.setting(obj, "reso_chunk", 0.0) or 0.0), int(convert.setting(obj, "reso_lod", 0) or 0),
                 round(float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0), 6),
                 [m.name if m else "" for m in map(convert.slot_material, obj.material_slots)], scat,
-                splat.settings_key(obj)]
+                lightbake.settings_key(obj), splat.settings_key(obj)]
 
     @staticmethod
     def _world_matches(slot, entry):
@@ -944,6 +1039,7 @@ class Syncer:
         self.used: set[str] = set()
         self.mat_done: dict[str, str] = {}
         self.height_files: dict = {}
+        self.baked: dict[tuple, lightbake.BakedMaterial] = {}
         self.mats_replaced: set[str] = set()
         self.jobs: list[_Job] = []
         self.load(collection.name)
@@ -955,6 +1051,7 @@ class Syncer:
             self.dirty = self.dirty | dirty_since(prev["seq"])
 
         objs = synced_objects(collection)
+        self.avatar_lamps = [o for o in objs if lamps.mode(o) == "AVATARS" and is_active(o)]
         obj_uids = ensure_uids(objs)
         mats = {m for o in objs for m in map(convert.slot_material, o.material_slots) if m}
         # scatter layers bring their sources' materials (merged meshes carry them; instances use them)
