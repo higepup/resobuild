@@ -6,6 +6,7 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
     Assets                         tag rb:assets
       Textures/<image>             tag rb:tex:<content hash>:<P|B>   StaticTexture2D
       Materials/<material>         tag rb:mat:<material uid>:<hash>  PBS_Metallic / UnlitMaterial
+        Scroll                     tag rb:pan:<settings hash>        Panner2D driving its TextureOffset
       Meshes/<object>              tag rb:mesh:<mesh hash>           StaticMesh
     <object>                       tag rb:obj:<object uid>:<hash>    MeshRenderer (SkinnedMeshRenderer with
                                                                      blendshapes), colliders
@@ -37,7 +38,7 @@ import uuid
 
 import bpy
 
-from . import convert, splat
+from . import convert, pan as pan_mod, scatter, splat
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, ref, uri
 
 MANAGED = ("MeshRenderer", "SkinnedMeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
@@ -263,10 +264,11 @@ class Syncer:
         self.members_cache: dict[str, set[str]] = {}
         self.missing: set = set()
         self.ref_lists: list[tuple[str, str, list[str]]] = []
+        self.offset_resets: list[tuple[str, str]] = []  # (material component, type) whose texture stopped scrolling
         self.pending_meshes: list[tuple[convert.MeshData, dict]] = []
         self.pending_textures: list[tuple[str, dict]] = []
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
-                                     "chunks sent", "instances sent", "meshes imported", "textures imported",
+                                     "chunks sent", "instances sent", "meshes imported", "textures imported", "textures fixed",
                                      "materials changed", "reused", "weights updated")}
         self.cache: dict | None = None   # uid -> entry from the last sync of this collection (None: no reuse)
         self.new_cache: dict = {}
@@ -359,6 +361,18 @@ class Syncer:
         self.q.flush()
 
     # ------------------------------------------------------------------ assets
+    def direct_load_old_textures(self):
+        """Turn DirectLoad on for uncompressed textures sent before sync set it (see texture_file); this also
+        loads the ones that had failed."""
+        for s in self.tex_root.get("children") or []:
+            parts = _tag(s).split(":")
+            c = self.component(s, "StaticTexture2D")
+            if c is None or len(parts) != 4 or parts[1] != "tex" or parts[3] not in ("P", "PC", "BC"):
+                continue
+            if (c["members"].get("DirectLoad") or {}).get("value") is False:
+                self.q.update_component(c["id"], {"DirectLoad": b(True)})
+                self.stats["textures fixed"] += 1
+
     def texture(self, img, point: bool) -> str:
         return self.texture_file(convert.image_file(img), img.name, point)
 
@@ -377,6 +391,9 @@ class Syncer:
             "URL": uri(""),  # filled in by flush() once the import returns
             "FilterMode": enum_n("Point" if point else "Bilinear", "TextureFilterMode"),
             "Uncompressed": b(point or clamp),  # block compression smears pixel art and weight maps
+            # load those straight from the file: Resonite now and then (a few % of imports) fails to make the
+            # converted variant and remembers that for the session; a missing weight map blends all layers evenly
+            "DirectLoad": b(point or clamp),
             "WrapModeU": wrap,
             "WrapModeV": wrap,
         })
@@ -391,6 +408,7 @@ class Syncer:
         material (None: the default one) or a splat.SplatSet (a terrain's blended layers)."""
         if uid in self.mat_done:
             return self.mat_done[uid]
+        pan = offset_id = None
         if isinstance(mat, splat.SplatSet):
             type_name, members, digest = self._splat_members(mat)
             name = mat.name
@@ -398,6 +416,7 @@ class Syncer:
             info = convert.material_info(mat)
             name = info.name
             tex = self.texture(info.image, info.point_filter) if info.image else None
+            pan = pan_mod.settings(mat) if tex else None
             type_name = "UnlitMaterial" if info.unlit else "PBS_Metallic"
             digest = _h(type_name, info.color, info.alpha_clip, info.alpha_blend, tex and self._tex_tag_of(tex))
             col = colorx(*info.color)
@@ -415,30 +434,70 @@ class Syncer:
         slot = self.materials.get(uid)
         comp = self.component(slot, type_name) if slot else None
         if slot and comp:
-            if _tag(slot) != tag:
+            changed = _tag(slot) != tag
+            if changed:
                 self.set_members(comp["id"], type_name, members)
                 self.q.update_slot(slot["id"], tag=tag, name=name)
+            cid, sid = comp["id"], slot["id"]
+            offset_id = ((comp.get("members") or {}).get("TextureOffset") or {}).get("id")
+            if self._pan(sid, slot, cid, type_name, offset_id, pan) or changed:
                 self.stats["materials changed"] += 1
-            cid = comp["id"]
         else:
             if slot:  # type flipped: replace the slot; objects using it get their renderers refreshed
                 self.q.remove_slot(slot["id"])
                 self.mats_replaced.add(uid)
             sid = self.q.add_slot(self.mat_root["id"], name, tag=tag)
+            if pan:  # a client-assigned ID on the field, so the Panner2D can target it in the same batch
+                offset_id = self.link.new_id()
+                members["TextureOffset"] = {**f2(0.0, 0.0), "id": offset_id}
             cid = self.add(sid, type_name, members)
+            self._pan(sid, None, cid, type_name, offset_id, pan)
             self.stats["materials changed"] += 1
         self.mat_done[uid] = cid
         return cid
+
+    def _pan(self, sid, slot, cid, type_name, offset_id, pan) -> bool:
+        """Create, update or remove the Panner2D that scrolls a material's texture; returns whether it changed.
+        It sits on its own tagged child slot, so a Panner2D added by hand to the material's slot is left alone.
+        slot: the material's slot as loaded (None: just created)."""
+        old = next((ch for ch in (slot or {}).get("children") or [] if _tag(ch).startswith("rb:pan:")), None)
+        if pan is None:
+            if old is None:
+                return False
+            self.q.remove_slot(old["id"])
+            # only once the panner is gone: while it drives the field, it takes a new value as its own position
+            self.offset_resets.append((cid, type_name))
+            return True
+        p = pan_mod.panner(pan)
+        tag = f"rb:pan:{_h(p)}"
+        comp = self.component(old, "Panner2D") if old else None
+        if comp and _tag(old) == tag:
+            return False
+        members = {"_target": ref(offset_id), "_speed": f2(*p["speed"]), "_repeat": f2(*p["repeat"]),
+                   "_preOffset": f2(*p["pre_offset"]), "_offset": f2(*p["offset"]), "PingPong": b(p["ping_pong"])}
+        if comp:
+            self.set_members(comp["id"], "Panner2D", members)
+            self.q.update_slot(old["id"], tag=tag)
+            return True
+        if old:
+            self.q.remove_slot(old["id"])
+        self.add(self.q.add_slot(sid, "Scroll", tag=tag), "Panner2D", members)
+        return True
 
     def _splat_members(self, ss: "splat.SplatSet"):
         """PBS_ColorSplatMetallic members for a set of up to 4 layers: the colour map (bilinear, clamped), packed
         height map (point) and each layer's albedo texture and colour, all four slots filled; plus a digest."""
         infos = [convert.material_info(m) for m in ss.mats]
-        cmap = self.texture_file(convert.png_file(ss.rgba), f"{ss.name} map", point=False, clamp=True)
+        for m in ss.mats:
+            if pan_mod.settings(m) and ("pan", m.name) not in self.missing:
+                self.missing.add(("pan", m.name))
+                self.log(f"note: {m.name!r} doesn't scroll where it is blended with other surface layers")
+        cmap = self.texture_file(convert.png_file(splat.srgb_encoded(ss.rgba)), f"{ss.name} map", point=False, clamp=True)
         floor = splat.height_floor(ss.transition)
         hkey = tuple((i.image.name, tuple(i.image.size)) if i.image else None for i in infos) + (round(floor, 6),)
         if hkey not in self.height_files:
-            self.height_files[hkey] = convert.png_file(splat.packed_heights([i.image for i in infos], floor))
+            self.height_files[hkey] = convert.png_file(
+                splat.srgb_encoded(splat.packed_heights([i.image for i in infos], floor)))
         hmap = self.texture_file(self.height_files[hkey], f"{ss.name} heights", point=True)
         members = {"ColorMap": ref(cmap), "ColorMapScale": f2(*ss.scale), "ColorMapOffset": f2(*ss.offset),
                    "PackedHeightMap": ref(hmap), "HeightTransitionRange": f(ss.transition),
@@ -506,6 +565,7 @@ class Syncer:
 
         self.textures = {_tag(s): self.component(s, "StaticTexture2D")["id"] for s in self.tex_root.get("children") or []
                          if _tag(s).startswith("rb:tex:") and self.component(s, "StaticTexture2D")}
+        self.direct_load_old_textures()
         self.meshes = {_tag(s): self.component(s, "StaticMesh")["id"] for s in self.mesh_root.get("children") or []
                        if _tag(s).startswith("rb:mesh:") and self.component(s, "StaticMesh")}
         self.materials = {}
@@ -918,6 +978,9 @@ class Syncer:
         for m in sorted(mats, key=lambda m: m.name):
             self.material(m, mat_uids[m])
         self.flush()
+        for cid, type_name in self.offset_resets:
+            self.set_members(cid, type_name, {"TextureOffset": f2(0.0, 0.0)})
+        self.offset_resets = []
 
         def depth(o):
             d = 0
@@ -959,7 +1022,8 @@ class Syncer:
 
 def sync(url: str, collection=None, log=print, force=False) -> dict:
     collection = collection or bpy.context.scene.collection
-    depsgraph = bpy.context.evaluated_depsgraph_get()  # flushes pending updates into the edit marks first
+    # flushes pending updates into the edit marks first; scatter layers catch up with edited source objects
+    depsgraph = scatter.settled_depsgraph()
     t0 = time.perf_counter()
     # Syncer.run consumes only the edits made since this collection's last sync, and records what it sent only
     # when it gets to the end: a failed sync leaves every edit pending for the next try.

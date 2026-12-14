@@ -769,6 +769,17 @@ def sample(ss: SplatSet, uv) -> np.ndarray:
             + px(x0, y0 + 1) * (1 - tx) * ty + px(x0 + 1, y0 + 1) * tx * ty)
 
 
+def srgb_encoded(rgba: np.ndarray) -> np.ndarray:
+    """A (h, w, 4) uint8 data map (weights or heights) as the file to send. Sync loads these with DirectLoad, and
+    Resonite then always decodes RGB as sRGB (PreferredProfile is ignored; alpha stays linear), so RGB is stored
+    sRGB encoded and the shader gets the linear values back."""
+    v = np.arange(256) / 255.0
+    lut = np.where(v <= 0.0031308, v * 12.92, 1.055 * np.maximum(v, 1e-9) ** (1 / 2.4) - 0.055)
+    out = rgba.copy()
+    out[..., :3] = np.floor(lut * 255.0 + 0.5).astype(np.uint8)[rgba[..., :3]]
+    return out
+
+
 # ------------------------------------------------------------------------------------------- height maps
 def image_pixels(img) -> np.ndarray:
     w, h = img.size

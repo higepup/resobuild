@@ -73,6 +73,49 @@ check("selecting another layer regenerates the preview", np.abs(part2 - part).ma
 s.preview_upto = False
 check("turning preview off restores the full terrain", np.abs(attr(t, "rb_height") - full).max() < 1e-4)
 
+# live thumbnails: layer edits refresh the images (scheduled from a timer in a window) but not the terrain
+def thumb(obj, index, what):
+    im = viz.thumb_image(obj, index, what)
+    if im is None:
+        return None
+    p = np.empty(viz.THUMB * viz.THUMB * 4, np.float32)
+    im.pixels.foreach_get(p)
+    return p
+
+
+check("nothing to refresh right after a generate", not viz.refresh_live(t))
+generated, rec_before, orig = thumb(t, 0, "output"), viz.record(t), {}
+for prop, value in (("scale", 40.0), ("octaves", 2), ("seed", 9), ("warp", 60.0), ("offset_x", 25.0), ("offset_y", -25.0)):
+    prev = thumb(t, 0, "output")
+    orig[prop] = getattr(s.layers[0], prop)
+    setattr(s.layers[0], prop, value)
+    check(f"changing {prop} changes the noise thumbnail",
+          viz.refresh_live(t) and np.abs(thumb(t, 0, "output") - prev).max() > 0.05)
+check("live thumbnails leave the terrain and its record alone",
+      np.array_equal(attr(t, "rb_height"), full) and viz.record(t) is rec_before)
+dup = t.copy()
+bpy.context.scene.collection.objects.link(dup)
+mine = thumb(t, 0, "output")
+dup.reso_stack.layers[0].seed = 77
+check("a duplicate's edit leaves the original's thumbnails alone", viz.refresh_live(dup)
+      and np.array_equal(thumb(t, 0, "output"), mine) and not np.array_equal(thumb(dup, 0, "output"), mine))
+bpy.data.objects.remove(dup)
+s.layers[1].mask = "NONE"
+viz.refresh_live(t)
+check("turning a mask off removes its thumbnail", viz.thumb_image(t, 1, "mask") is None)
+s.layers[1].mask = "NOISE"
+for prop, value in orig.items():
+    setattr(s.layers[0], prop, value)
+check("going back to the generated settings restores its thumbnails",
+      viz.refresh_live(t) and np.array_equal(thumb(t, 0, "output"), generated))
+
+rec_before["params"] = ""  # as decoded from a file saved before snapshots kept a settings hash
+prev, s.seed = thumb(t, 0, "output"), 1280
+check("snapshots from an older file still follow a World Seed change",
+      viz.refresh_live(t) and np.abs(thumb(t, 0, "output") - prev).max() > 0.05)
+s.seed = 0
+stack.generate(t, force=True)
+
 # overlay channels
 dg = bpy.context.evaluated_depsgraph_get()
 before = sorted(a.name for a in t.data.attributes)

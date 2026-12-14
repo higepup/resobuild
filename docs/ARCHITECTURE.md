@@ -82,7 +82,8 @@ triangles for sync, and keeps the Blender viewport preview (object-linked previe
 
 **`scatter`**: scatter layers (`obj.reso_scatter`): a separate object whose `ResoBuild Scatter: <object>` node
 group reads a terrain through Object Info and instances a collection on Poisson-disc points, filtered by surface
-layer, height, slope and an attribute mask. *Merged* mode realizes the instances; *Instances* mode keeps them.
+layer, height, slope and an attribute mask, spaced by the items' sizes. Items can have their own per-instance
+settings. *Merged* mode realizes the instances; *Instances* mode keeps them.
 Also **Populate**, a five-layer starter ecosystem.
 
 **`water`**: a flat, chunked, alpha-blended pixel-water plane over a terrain's footprint. Records the water level
@@ -92,11 +93,14 @@ on the terrain (`reso_water_level`, used by Populate) and moves the terrain's Sa
 shading, 16 px/m per-face UVs and generated 32 px palette tiles, into `RB Assets/<Kind>` collections that are
 excluded from the view layer.
 
+**`pan`**: scrolling textures: the material settings, their panel and the driven preview nodes. See
+[Scrolling textures](#scrolling-textures).
+
 **`viz`**: visualisation. Per-layer snapshots from each Generate, thumbnails, and the GPU terrain overlay with a
 colour-bar legend. See [Visualisation](#visualisation).
 
 **`__init__`**: add-on registration, scene/object/material properties, the Sync / Rebuild all / Pixel-sharp
-textures / Add Terrain operators, the sidebar panel, and the depsgraph handler that feeds change tracking,
+textures / Set on all materials / Add Terrain operators, the sidebar panel, and the depsgraph handler that feeds change tracking,
 the overlay and auto-sync.
 
 ## Coordinate conventions
@@ -127,6 +131,7 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 | `rb:assets`, `rb:textures`, `rb:materials`, `rb:meshes` | `Assets` and its three folders | |
 | `rb:tex:<file hash>:<P\|B>[C]` | one per texture (P = Point, B = Bilinear, C = clamped edges: blend colour maps) | `StaticTexture2D` |
 | `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`) | `PBS_Metallic`, `UnlitMaterial` or `PBS_ColorSplatMetallic` |
+| `rb:pan:<settings hash>` | `Scroll`, child of a material whose texture scrolls | `Panner2D` |
 | `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
 | `rb:obj:<object uid>:<config hash>` | one per Blender object, nested by parenting | `MeshRenderer` (`SkinnedMeshRenderer` with blendshapes), `MeshCollider` or `BoxCollider` |
 | `rb:chunk:<i_j>:<hash>` | child of a chunked object, one per chunk | `MeshRenderer`, `MeshCollider`, `LODGroup` |
@@ -164,11 +169,36 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
   LODs are split and decimated from the evaluated mesh. Absolute (non-relative) shape keys are baked too.
 - On each sync the whole subtree under `rb:root` is read once and indexed by tag.
 
+### Scrolling textures
+
+**Scroll Texture** on a material (`reso_pan`, with `reso_pan_speed`, `reso_pan_repeat`, `reso_pan_ping_pong`) becomes
+a `Panner2D` whose `_target` is the material's `TextureOffset`. The settings are Panner2D's own.
+
+- A new material gets a client-assigned ID on its `TextureOffset` field (ResoniteLink accepts an `id` on any member
+  it writes), so the panner can target it in the same batch. An existing material's field ID comes from the load.
+- The panner has its own child slot, so one added by hand to the material's slot is never touched. When scrolling is
+  turned off, the offset goes back to 0 one batch after the slot is removed: a live Panner2D takes a value written
+  to its target as its own new position.
+- Panner2D's ping-pong formula leaves its range for negative speeds, so `pan.panner()` sends those as a positive
+  speed with `_preOffset` = Repeat and `_offset` = -Repeat.
+- In Blender a Mapping node (`ResoBuild Pan`) in front of the synced image has drivers with the same formula, so
+  playing the timeline previews it. They use only Blender's simple expressions, which run without script permission.
+  Resonite's phase follows the world's time, so the two match in motion, not in position at a given moment.
+- It needs an image, and doesn't apply to blended layers: `PBS_ColorSplatMetallic` has one `TextureOffset` for all
+  its layers. Sync reports such materials.
+
 ### Content addressing and garbage collection
 
 - **Meshes** are tagged with the first 16 hex characters of a SHA-256 over the import header and payload.
   **Textures** with a SHA-256 of the PNG file plus the filter mode. Identical meshes and textures are imported
   once and shared; a reverted edit reuses the old asset.
+- **Uncompressed textures use `DirectLoad`** (pixel art, weight and height maps). Otherwise Resonite converts each
+  one to a variant first, and that failed for about 4% of imports (9 of 240, against 0 of 240 with DirectLoad;
+  "Could not gather asset variant" in its log). It remembers the failure for the session, also for a re-import of
+  the same file. A chunk whose weight map is missing shows all its layers mixed evenly. Sync turns DirectLoad on for
+  textures sent before it did this. DirectLoad always decodes RGB as sRGB, whatever `PreferredProfile` says, so
+  weight and height maps are stored sRGB encoded (`splat.srgb_encoded`; alpha is linear either way). Plain values
+  would reach the shader too low, and zero-weight layers would show through around every border.
 - **Materials** are addressed by uid, not content: a colour or texture change updates the existing component in
   place. A blended layer set's uid comes from its object and its layers, so a new colour map updates it in place. A lit/unlit flip changes the component type, so the material slot is replaced and every object using it
   gets its renderers rebuilt.
@@ -321,10 +351,27 @@ render.
 what sync sends for the top faces changes.
 
 **6. Scatter.** A scatter object has the terrain's transform and reads the terrain's evaluated mesh. Poisson
-points (density per m², minimum distance) on faces selected by surface layer index (first 16 layers), height,
-maximum slope and an attribute range; density is modulated by clustering noise; each point gets random yaw,
-optional alignment to the ground normal, random scale and a sink offset, and picks a random object from the
-collection.
+points (density per m² of ground plan, minimum distance) on faces selected by surface layer index (first 16
+layers), height, maximum slope and an attribute range; density is modulated by clustering noise; each instance gets
+random yaw, optional alignment to the ground normal, random scale and a sink offset. The items of the collection (its
+objects and its child collections) share the density equally.
+
+- **Per-item settings.** `reso_scatter.items` holds a `ScatterItem` for each item that has its own scale range,
+  alignment, random rotation or sink. Each has a `use_` flag; without it the item follows the layer
+  (`scatter.item_settings`). They belong to the layer, so two layers can treat the same object differently.
+- **Item size.** `scatter.item_radius` measures the evaluated source: the radius of the vertical cylinder around its
+  origin that holds it at any yaw, and at any tilt up to Align to Ground × Max Slope. Cylinders that don't overlap
+  mean items that don't, so small plants also stay out from under tree crowns.
+- **Size classes.** A Poisson pass knows one distance only. Each item's scale range is therefore split into classes
+  of at most 1.25× (wider when a layer would need more than 48), each placed by one `ResoBuild Scatter Class` group
+  node, largest first. Within a class the distance is twice its largest radius (or Min Distance); against everything
+  placed before, it is the class's largest radius plus the other item's. The ground is flattened to z = 0 first, so
+  distances are horizontal.
+- **Between layers.** Each layer's points come from its own `ResoBuild Scatter Points: <object>` group, which nests
+  the group of the layer before it. The layer with the largest items goes first. So changing a layer can move items in
+  the layers after it. Min Distance only counts within a layer.
+- **Staying current.** Sizes and order are baked into the groups. `scatter.refresh` compares them with the sources
+  after every depsgraph update and before a sync, and rebuilds the layers that differ.
 
 | Sync As | In Blender | In Resonite |
 |---|---|---|
@@ -467,6 +514,10 @@ Resonite.
 - **Thumbnails.** 64 px images (`.RB <token> L<n> output|mask|result`, hidden from image lists, not saved) with
   preview icons: the result thumbnail in the layer list, and output / mask / result in the layer panel. A load
   handler rebuilds them from the saved snapshots, so they come back without generating again.
+- **Live thumbnails.** A layer edit, undo or redo schedules `viz.refresh_live`, which runs the stack untiled at no
+  more than about 128 cells across and redraws only the thumbnails. The terrain, the snapshots and the overlay stay
+  those of the last Generate. The snapshots carry a hash of the settings they were made with, so going back to those
+  settings shows the saved ones again and reopening a file with ungenerated edits refreshes them.
 - **Preview Up To Layer.** Generates only down to the selected layer; selecting another layer regenerates.
   Meant to be turned off before syncing.
 - **Overlay.** A GPU shader (`gpu` module) drawn after the scene in every 3D view, in any shading mode, with

@@ -11,12 +11,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from resobuild import link as rlink, sync  # noqa: E402
 
 # ------------------------------------------------------------------------------------------ fake world
-MEMBERS = {"URL", "FilterMode", "Uncompressed", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
+MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
            "AlbedoColor", "Smoothness", "Metallic", "AlbedoTexture", "AlphaCutoff", "Mesh", "Materials", "LODs",
            "Type", "CharacterCollider", "Size", "Offset", "BlendShapeWeights",
            # PBS_ColorSplatMetallic (blended surface layers)
            "ColorMap", "ColorMapScale", "ColorMapOffset", "PackedHeightMap", "HeightTransitionRange",
-           "TextureScale", "TextureOffset"} | {f"{m}{k}" for m in ("AlbedoColor", "AlbedoTexture", "Metallic",
+           "TextureScale", "TextureOffset",
+           # Panner2D (scrolling textures)
+           "_target", "_speed", "_repeat", "_preOffset", "_offset", "PingPong"} | {f"{m}{k}" for m in ("AlbedoColor", "AlbedoTexture", "Metallic",
                                                                   "Smoothness") for k in range(4)}
 
 
@@ -91,10 +93,17 @@ class FakeWorld:
             cid = d.get("id") or f"C{next(self.ids)}"
             self.comps[cid] = {"type": d["componentType"], "members": dict(d.get("members") or {}),
                                "slot": op["containerSlotId"]}
+            if d["componentType"].endswith(("PBS_Metallic", "UnlitMaterial")):  # every field has an ID in Resonite
+                field = self.comps[cid]["members"].setdefault(
+                    "TextureOffset", {"$type": "float2", "value": {"x": 0.0, "y": 0.0}})
+                field.setdefault("id", f"M{next(self.ids)}")
             self.slots[op["containerSlotId"]]["components"].append(cid)
             return {"success": True, "entityId": cid}
         if t == "updateComponent":
-            self.comps[op["data"]["id"]]["members"].update(op["data"]["members"])
+            have = self.comps[op["data"]["id"]]["members"]
+            for k, v in op["data"]["members"].items():
+                old_id = (have.get(k) or {}).get("id")  # fields keep their IDs
+                have[k] = {"id": old_id, **v} if old_id else v
             return {"success": True}
         if t == "removeComponent":
             c = self.comps.pop(op["componentId"])

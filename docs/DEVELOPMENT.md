@@ -66,11 +66,15 @@ They leave their scene in the world to look at.
 | Script | Resonite | Window / GPU | What it checks |
 |---|---|---|---|
 | `test_heightfield.py` | no | no | Heightfield engine: determinism per seed, seamless generator tiles, tiled vs untiled erosion, erosion effects, thermal talus limit and mass conservation, operators and masks, a time budget (512² default stack under 5 s). |
-| `test_stack.py` | no | `--preview-dir` renders | Every preset (attributes, relief, under 10 s at 128 m), sculpt preservation, skipping unchanged generation, a road along a curve, seamless tiled generation. |
+| `test_stack.py` | no | `--preview-dir` renders | Every preset (attributes, relief, under 10 s at 128 m), sculpt preservation, skipping unchanged generation, a road along a curve, noise offsets, seamless tiled generation. |
 | `test_surface.py` | no | `--preview` renders | Default surface layers and their rules (rock on steep faces, sand low, snow high, dirt from `rb_flow`), reordering. |
 | `test_scatter.py` | optional | `--preview` renders | Scatter on the Grass layer only, slope limit, determinism, minimum distance, Merged mode. With a URL: merged and Instances sync, transparent water, no-op resync, reseed. |
+| `test_scatter_spacing.py` | no | no | Per-item settings (own scale, alignment, rotation and sink, the rest following the layer) and spacing: no two instances overlap, measured on the placed geometry, with mixed sizes, several layers, the same seed twice, duplicated and renamed layers, child collections, edited or modified sources and Populate; small items still stand close together. |
 | `test_assets.py` | no | `--preview` renders | Every asset generator: determinism, triangle budgets, base at z = 0, flat shading, 16 px/m UVs, Closest materials, conversion, `RB Assets` collections. |
-| `test_viz.py` | no | no | Layer snapshots, thumbnails, Preview Up To Layer, every overlay channel's values, chunk channel matches sync's chunks, overlay never changes the mesh. |
+| `test_pixel_setup.py` | no | no | Pixel-sharp textures covers every material of all selected objects (the active object when nothing is selected), and a blended terrain's layer materials rather than its previews. |
+| `test_pan.py` | no | no | Scrolling textures: the Blender preview moves like Panner2D's formula (wrapping, ping-pong, negative speeds), its nodes come and go cleanly, playback isn't seen as an edit; against the fake world the Panner2D targets the material's `TextureOffset`, is updated in place, repaired, removed with the offset reset, and follows a lit/unlit flip. |
+| `test_material_settings.py` | no | no | The Unlit / Cutout / Transparent / Scroll buttons set every material of the selected objects (a blended terrain's layer materials, not its previews), Scroll only where there is an image, each keeping its own values unless one's are copied to all; the panel lists every material with its own toggles. |
+| `test_viz.py` | no | no | Layer snapshots, thumbnails, thumbnails following layer edits without a Generate, Preview Up To Layer, every overlay channel's values, chunk channel matches sync's chunks, overlay never changes the mesh. |
 | `test_viz_persist.py` | no | no | Tiling settings in the stack panel, one chunk for unchunked objects, snapshots and thumbnails surviving a rename, save + reopen and a duplicate. |
 | `test_scatter_source.py` | no | no | Add Scatter Layer never picks a source holding the terrain or the layer (falls back to `RB Assets`, warns otherwise); the Collection picker refuses such collections. |
 | `test_sync_bugs.py` | no | no | Sync against an in-memory fake world: an edit in collection B survives a sync of A, a failed sync keeps edits, the default material survives reuse, a scene sync skips excluded and render-disabled collections while their scatter instances still work. |
@@ -96,9 +100,13 @@ blender -b --factory-startup --python tools/test_stack.py [-- --preview-dir DIR]
 blender -b --factory-startup --python tools/test_surface.py [-- --preview out.png]
 blender -b --factory-startup --python tools/test_scatter.py [-- --preview out.png]
 blender -b --factory-startup --python tools/test_assets.py [-- --preview out.png]
+blender -b --factory-startup --python tools/test_pixel_setup.py
+blender -b --factory-startup --python tools/test_pan.py
+blender -b --factory-startup --python tools/test_material_settings.py
 blender -b --factory-startup --python tools/test_viz.py
 blender -b --factory-startup --python tools/test_viz_persist.py [-- --blend PATH]
 blender -b --factory-startup --python tools/test_scatter_source.py
+blender -b --factory-startup --python tools/test_scatter_spacing.py
 blender -b --factory-startup --python tools/test_sync_bugs.py
 blender -b --factory-startup --python tools/test_shapes_visibility.py
 blender -b --factory-startup --python tools/test_surface_brushes.py
