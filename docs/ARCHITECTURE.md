@@ -106,6 +106,10 @@ excluded from the view layer.
 **`viz`**: visualisation. Per-layer snapshots from each Generate, thumbnails, and the GPU terrain overlay with a
 colour-bar legend. See [Visualisation](#visualisation).
 
+**`diagnostics`**: what the collection costs in Resonite. See [Diagnostics](#diagnostics).
+
+**`optimize`**: suggestions from a diagnostics report, and their buttons.
+
 **`__init__`**: add-on registration, scene/object/material properties, the Sync / Rebuild all / Pixel-sharp
 textures / Set on all materials / Add Terrain operators, the sidebar panel, and the depsgraph handler that feeds change tracking,
 the overlay and auto-sync.
@@ -231,7 +235,8 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
 - **Sync** makes one `lightbake.BakedMaterial` per material and bake. They are updated before the reuse check, so
   edits to the original material reach them even when no object is rebuilt. The texture colour inside the light map only
   follows with a new bake.
-- The baked maps are filtered like the material's own texture (Closest -> Point); a material without a texture
+- The baked maps are filtered like the material's own texture (Closest -> Point) unless the bake's **Filter** says
+  otherwise; a material without a texture
   follows the first textured one on its object. Maps up to 1024 go uncompressed with DirectLoad, larger ones compressed.
 - Unlit, transparent and scrolling materials keep their normal component (`PBS_MultiUV_Metallic` has no transparent
   mode). Terrain, scatter, water and instanced scatter sources show no baked light.
@@ -253,6 +258,35 @@ A lamp's `reso_light_mode` is *Baked Only* (default), *Live* or *Avatars and Pro
 - **Brightness:** Blender falls off with 1/d², Unity with 1 / (1 + 25 d²/range²), so the two are matched 2 m from the
   lamp. Unity's intensity is a gamma value here (`m_LightsUseLinearIntensity: 0` in Renderite), hence the power of
   1/2.2. The automatic range ends where a white surface gets 0.02. Area lamps become 150° spots.
+
+### Diagnostics
+
+**Analyze** reports texture memory (textures, baked light, baked occlusion, blend maps), meshes, triangles, draw calls,
+lights and colliders, for the whole collection or the selected objects. `diagnostics.DrySyncer` is the real `Syncer`
+run against a pretend empty world: it converts everything like a first sync, sends nothing and records textures,
+renderers and meshes. So anything sync does differently later shows up without changes here. `test_diagnostics.py`
+compares it with a real sync.
+
+- Video memory is estimated from each file's size in pixels: 4 bytes per pixel uncompressed, 1/2 (BC1) or 1 (BC3) when
+  compressed, plus a third for mipmaps. A file with an alpha channel counts as BC3 even when it is fully opaque.
+- Triangles and draw calls are at full detail, before LODs and culling, and leave hidden objects out. Their textures
+  and meshes do count.
+- Reports are kept per scene until Blender closes.
+
+**Suggestions** (`optimize`) are worked out from the report each time the panel draws; their buttons change ordinary
+settings, can be undone, and analyze again:
+
+| Suggestion | When | What the button does |
+|---|---|---|
+| Linear | Closest textures of 512 pixels or more | Sets the Image Texture nodes to Linear, so they are compressed |
+| Shrink | finer than 1200 pixels per metre, even where the texture is stretched the most | Switches to halved copies; the originals stay in the file |
+| Shared light map | One Map per Material takes over 5 MB more than one map would | Bakes those objects again into one map |
+| Maps sent twice | Closest and Linear materials share a baked map | Sets the bake's **Filter** to Linear |
+| Occlusion | over 5 MB of baked occlusion | Removes it, keeps the light |
+| Decimate | over 5000 triangles and under 1 m | Adds a Decimate modifier at 0.5 |
+| Terrain LODs | a terrain over 20,000 triangles without them | Two levels, chunks of 16 m if it has none |
+| Lamp shadows | more than 3 lamps with them | Turns them off |
+| Hidden objects | they alone use over 5 MB | Only selects them |
 
 ### Content addressing and garbage collection
 

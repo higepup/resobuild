@@ -321,10 +321,11 @@ if bpy is not None:
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
-        from . import assets, lamps, lightbake, pan, scatter, stack, surface, viz, water
+        from . import assets, diagnostics, lamps, lightbake, pan, scatter, stack, surface, viz, water
         pan.register()
         lamps.register()
         lightbake.register()
+        diagnostics.register()
         for c in assets.classes:
             bpy.utils.register_class(c)
         stack.register()
@@ -334,7 +335,8 @@ if bpy is not None:
         water.register()
         for c in _classes:
             bpy.utils.register_class(c)
-        bpy.utils.register_class(lightbake.RESOBUILD_PT_light)  # a child of the panel above
+        bpy.utils.register_class(lightbake.RESOBUILD_PT_light)  # children of the panel above
+        bpy.utils.register_class(diagnostics.RESOBUILD_PT_diagnostics)
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
         from . import sync as _sync
         _sync.set_tracking(True)
@@ -348,10 +350,12 @@ if bpy is not None:
             bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
         if bpy.app.timers.is_registered(_auto_tick):
             bpy.app.timers.unregister(_auto_tick)
-        from . import lamps, lightbake
+        from . import diagnostics, lamps, lightbake
+        bpy.utils.unregister_class(diagnostics.RESOBUILD_PT_diagnostics)
         bpy.utils.unregister_class(lightbake.RESOBUILD_PT_light)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
+        diagnostics.unregister()
         lightbake.unregister()
         lamps.unregister()
         from . import assets, pan, scatter, stack, surface, viz, water
