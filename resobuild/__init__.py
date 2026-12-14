@@ -184,6 +184,11 @@ if bpy is not None:
             _auto["timer"] = True
             bpy.app.timers.register(_auto_tick, first_interval=0.4)
 
+    @persistent
+    def _on_load(*_):
+        from . import sync as _sync
+        _sync.forget()  # another file's edits and what it sent
+
     def _auto_tick():
         ctx = bpy.context
         scene = ctx.scene
@@ -342,6 +347,7 @@ if bpy is not None:
         bpy.utils.register_class(lightbake.RESOBUILD_PT_light)  # children of the panel above
         bpy.utils.register_class(diagnostics.RESOBUILD_PT_diagnostics)
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
+        bpy.app.handlers.load_post.append(_on_load)
         from . import sync as _sync
         _sync.set_tracking(True)
         T.VIEW3D_MT_mesh_add.append(_menu_add)
@@ -352,6 +358,8 @@ if bpy is not None:
         bpy.types.VIEW3D_MT_mesh_add.remove(_menu_add)
         if _on_depsgraph in bpy.app.handlers.depsgraph_update_post:
             bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph)
+        if _on_load in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.remove(_on_load)
         if bpy.app.timers.is_registered(_auto_tick):
             bpy.app.timers.unregister(_auto_tick)
         from . import diagnostics, lamps, lightbake

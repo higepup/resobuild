@@ -47,6 +47,14 @@ def transform(matrix: Matrix):
     return (loc.x, loc.y, loc.z), (rot.x, rot.y, rot.z, rot.w), (sca.x, sca.y, sca.z)
 
 
+def to_reso_matrix(matrix: Matrix) -> Matrix:
+    return C @ matrix @ C_INV
+
+
+def from_reso_matrix(matrix: Matrix) -> Matrix:
+    return C_INV @ matrix @ C
+
+
 # ------------------------------------------------------------------------------------------- meshes
 @dataclass
 class MeshData:

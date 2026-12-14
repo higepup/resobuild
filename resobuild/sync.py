@@ -9,13 +9,17 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
                                                                      PBS_MultiUV_Metallic (baked light)
         Scroll                     tag rb:pan:<settings hash>        Panner2D driving its TextureOffset
       Meshes/<object>              tag rb:mesh:<mesh hash>           StaticMesh
-    <object>                       tag rb:obj:<object uid>:<hash>    MeshRenderer (SkinnedMeshRenderer with
+    <object>                       tag rb:obj:<object uid>:<hash>:<transform>
+                                                                     MeshRenderer (SkinnedMeshRenderer with
                                                                      blendshapes), colliders
         Light                      tag rb:light:<settings hash>      Light (lamps that are live)
       <child object> ...
 
 - Each sync compares Blender with those tags: a moved/renamed/hidden object is a slot update; an object's
   components are rebuilt only when its mesh, materials or collider settings change (the hash in its tag).
+- What an earlier sync sent is found again when it was renamed or moved in Resonite, or when the .blend was never
+  saved with its uids (see reconnect). A slot moved in Resonite moves its object in Blender, unless that was moved
+  too: then Blender wins.
 - Meshes and textures are content-addressed: imported once, shared, removed when nothing uses them.
 - A material keeps its component; colour/texture changes update it in place.
 - Shape keys become blendshapes (unless the object is chunked or collision only: then they are baked). Their
@@ -39,9 +43,11 @@ import time
 import uuid
 
 import bpy
+from mathutils import Matrix
 
-from . import convert, lamps, lightbake, pan as pan_mod, scatter, splat
+from . import convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, i as i32, ref, uri
+from .reconnect import tag as _tag, val as _val
 
 MANAGED = ("MeshRenderer", "SkinnedMeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
 LOD_SCREEN = (0.3, 0.1)  # screen-height fractions where LOD0 -> LOD1 and LOD1 -> LOD2 switch
@@ -62,14 +68,6 @@ def _file_hash(path: str) -> str:
         with open(path, "rb") as fh:
             _file_hash_cache[key] = hashlib.sha256(fh.read()).hexdigest()[:16]
     return _file_hash_cache[key]
-
-
-def _tag(slot) -> str:
-    return ((slot.get("tag") or {}).get("value")) or ""
-
-
-def _val(slot, key):
-    return (slot.get(key) or {}).get("value")
 
 
 def _short(type_name: str) -> str:
@@ -119,6 +117,7 @@ _tracking = False
 _seq = 0                                # edit sequence number; grows with every mark
 _edited: dict[str, int] = {}            # uid -> sequence number of its last geometry or settings change
 _CACHE: dict[tuple, dict] = {}          # (url, collection) -> {"root": slot id, "seq": edits seen, "objs": {uid: entry}}
+_ROOTS: dict[tuple, str] = {}           # (url, collection) -> id of a root that isn't at the world root
 
 
 def note_updates(depsgraph):
@@ -155,8 +154,14 @@ def dirty_since(seq: int) -> set[str]:
 def set_tracking(on: bool):
     global _tracking
     _tracking = on
+    forget()
+
+
+def forget():
+    """Drop everything remembered about earlier syncs (another .blend was opened)."""
     _edited.clear()
     _CACHE.clear()
+    _ROOTS.clear()
 
 
 def is_active(obj, collision_only=None) -> bool:
@@ -271,7 +276,8 @@ class Syncer:
         self.pending_textures: list[tuple[str, dict]] = []
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
                                      "chunks sent", "instances sent", "meshes imported", "textures imported", "textures fixed",
-                                     "materials changed", "reused", "weights updated", "lights changed")}
+                                     "materials changed", "reused", "weights updated", "lights changed",
+                                     "recognized by name", "moved in Resonite")}
         self.cache: dict | None = None   # uid -> entry from the last sync of this collection (None: no reuse)
         self.new_cache: dict = {}
         self.dirty: set = set()
@@ -610,7 +616,8 @@ class Syncer:
         return self.meshes[tag]
 
     # ------------------------------------------------------------------ load state from the world
-    def load(self, collection_name: str):
+    def load(self, collection_name: str, known: set[str] = frozenset()):
+        """known: uids of the objects to sync that had one before this sync, so may be in the world already."""
         name = f"ResoBuild: {collection_name}"
         world_root = self.link.get_slot("Root", depth=1)
         root_id = None
@@ -620,6 +627,9 @@ class Syncer:
                     root_id = ch["id"]
                 else:  # milestone-1 build or a stray slot with our name: start over
                     self.q.remove_slot(ch["id"])
+        self.world_tree = None
+        if root_id is None:
+            root_id = self._find_root(collection_name, name, known)
         self.root_existed = root_id is not None
         if root_id is None:
             self.root = {"id": self.q.add_slot("Root", name, tag="rb:root"), "children": []}
@@ -647,20 +657,93 @@ class Syncer:
         # object slots anywhere under the root (they nest by parenting)
         self.objects: dict[str, dict] = {}
         self.parent_of: dict[str, str] = {}
-
-        def walk(s, parent_id):
-            t = _tag(s)
-            if t.startswith("rb:obj:"):
-                self.objects[t.split(":")[2]] = s
-                self.parent_of[s["id"]] = parent_id
-            if t in ("rb:assets",):
-                return
-            for ch in s.get("children") or []:
-                walk(ch, s["id"])
-
-        for ch in self.root["children"]:
-            walk(ch, self.root["id"])
+        self.where = {self.root["id"]: Matrix.Identity(4)}  # slot id -> transform relative to the root
+        for s, pid, at in reconnect.walk(self.root):
+            self._take(s, pid, at)
+        self._find_strays(known)
         self.flush()
+
+    def _take(self, slot, parent_id, at):
+        """Remember an object slot. Of several with one uid (copies made in Resonite) the first counts, unless it was
+        moved and a later one is still where sync put it."""
+        uid = reconnect.uid(slot)
+        old = self.objects.get(uid)
+        if uid and (old is None or (reconnect.unmoved(slot) and not reconnect.unmoved(old))):
+            self.objects[uid] = slot
+            self.parent_of[slot["id"]] = parent_id
+            self.where[slot["id"]] = at
+
+    def _whole_world(self) -> dict:
+        """Every slot in the world (no components); read once per sync, and only when something isn't in its place."""
+        if self.world_tree is None:
+            self.world_tree = self.link.get_slot("Root", depth=-1)
+        return self.world_tree
+
+    def _find_root(self, collection_name, name, known):
+        """The id of this collection's root when it isn't at the world root under its name (None: not in the world)."""
+        key = (self.link.url, collection_name)
+        root_id = None
+        if key in _ROOTS:
+            try:
+                if _tag(self.link.get_slot(_ROOTS[key])) == reconnect.ROOT_TAG:
+                    return _ROOTS[key]
+            except LinkError:
+                pass  # gone, or another session's world
+            del _ROOTS[key]
+        others = {f"ResoBuild: {c.name}" for c in (*bpy.data.collections, *(s.collection for s in bpy.data.scenes))
+                  if c.name != collection_name}
+        root = reconnect.find_root(self._whole_world(), name, known, others)
+        if root is not None:
+            root_id = _ROOTS[key] = root["id"]
+            if _val(root, "name") != name:
+                self.q.update_slot(root_id, name=name)
+        return root_id
+
+    def _find_strays(self, known):
+        """Object slots that were parented somewhere outside the root."""
+        missing = known - self.objects.keys()
+        if not missing:
+            return
+        nodes = list(reconnect.walk(self._whole_world()))
+        root_at = next((at for s, _, at in nodes if s["id"] == self.root["id"]), Matrix.Identity(4)).inverted_safe()
+        for s, pid, at in reconnect.walk(self.world_tree, into_roots=False):
+            if reconnect.uid(s) in missing:
+                self._take(s, pid, root_at @ at)
+
+    def recognize(self, blocks: dict, slots: dict, pool) -> set[str]:
+        """Give blocks whose uid isn't in the world the uid of the slot with their name; returns those uids."""
+        found = reconnect.match_names(blocks, slots, pool)
+        for blk, uid in found.items():
+            _set_uid(blk, uid)
+            blocks[blk] = uid
+        self.stats["recognized by name"] += len(found)
+        return set(found.values())
+
+    def pull_moves(self, objs, obj_uids, outdated=frozenset()) -> bool:
+        """Move the Blender objects whose slots were moved in Resonite since the last sync, unless the object was
+        moved in Blender too. objs: parents first. outdated: uids whose place in Blender is older than the world's,
+        so the world's counts in any case. Returns whether anything moved."""
+        in_set = set(objs)
+        pulled = {}
+        for obj in objs:
+            parent = obj.parent if obj.parent in in_set else None
+            slot = self.objects.get(obj_uids[obj])
+            parent_slot = self.objects.get(obj_uids[parent]) if parent else self.root
+            sent = reconnect.sent_place(_tag(slot)) if slot else None
+            old = obj_uids[obj] in outdated
+            if slot is None or parent_slot is None or obj.library is not None or (sent is None and not old):
+                continue
+            now = self.where[parent_slot["id"]].inverted_safe() @ self.where[slot["id"]]
+            local = convert.to_reso_matrix(parent.matrix_world.inverted_safe() @ obj.matrix_world if parent
+                                           else obj.matrix_world)
+            if not reconnect.same(now, local) and (old or (not reconnect.same(now, sent)
+                                                           and reconnect.same(local, sent))):
+                pulled[obj] = (parent, convert.from_reso_matrix(now))
+        for obj, (parent, local) in pulled.items():
+            bpy.context.view_layer.update()  # a parent may just have moved
+            obj.matrix_world = parent.matrix_world @ local if parent else local
+        self.stats["moved in Resonite"] += len(pulled)
+        return bool(pulled)
 
     # ------------------------------------------------------------------ objects
     def _attach(self, job: _Job, mat_uids):
@@ -779,10 +862,10 @@ class Syncer:
                 and all(u in self.materials for u in entry["mat_uids"])
                 and not any(u in self.mats_replaced for u in entry["mat_uids"])):
             sid = slot["id"]
-            changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id)
+            changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id, entry["tag"])
             self._lamp(obj, sid, slot)
             if changes:
-                self.q.update_slot(sid, **changes)
+                self._update_slot(sid, changes)
                 self.stats["updated"] += 1
             else:
                 self.stats["unchanged"] += 1
@@ -832,17 +915,15 @@ class Syncer:
 
         if slot is None:
             sid = self.q.add_slot(parent_slot_id, obj.name, position=pos, rotation=rot, scale=sca,
-                                  active=active, tag=tag)
+                                  active=active, tag=reconnect.with_place(tag, pos, rot, sca))
             self.stats["created"] += 1
             rebuild = True
         else:
             sid = slot["id"]
-            changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id)
-            rebuild = _tag(slot) != tag or force or self._stale(rmats, mat_uids, data)
-            if rebuild:
-                changes["tag"] = tag
+            changes = self._slot_changes(slot, obj.name, pos, rot, sca, active, parent_slot_id, tag)
+            rebuild = reconnect.base_tag(_tag(slot)) != tag or force or self._stale(rmats, mat_uids, data)
             if changes:
-                self.q.update_slot(sid, **changes)
+                self._update_slot(sid, changes)
                 self.stats["updated"] += 1
             elif not rebuild:
                 self.stats["unchanged"] += 1
@@ -954,7 +1035,7 @@ class Syncer:
     @staticmethod
     def _world_matches(slot, entry):
         """The world still holds the slots this object sent last time (nobody deleted or replaced them)."""
-        if _tag(slot) != entry["tag"]:
+        if reconnect.base_tag(_tag(slot)) != entry["tag"]:
             return False
         chunks, insts = {}, {}
         for c in slot.get("children") or []:
@@ -966,7 +1047,8 @@ class Syncer:
                 insts[t.split(":")[2]] = t
         return chunks == entry["chunks"] and insts == entry["insts"]
 
-    def _slot_changes(self, slot, name, pos, rot, sca, active, parent_slot_id):
+    def _slot_changes(self, slot, name, pos, rot, sca, active, parent_slot_id, tag):
+        """tag: the object's tag without its transform."""
         changes = {}
         if _val(slot, "name") != name:
             changes["name"] = name
@@ -977,8 +1059,18 @@ class Syncer:
             if any(abs(have.get(a, 0) - w) > EPS for a, w in zip(axes, want)):
                 changes[key] = want
         if self.parent_of.get(slot["id"]) != parent_slot_id:
-            changes["parent"] = parent_slot_id
+            changes.update(parent=parent_slot_id, position=pos, rotation=rot, scale=sca)
+        sent = reconnect.sent_place(_tag(slot))
+        if (changes.keys() & {"position", "rotation", "scale"} or reconnect.base_tag(_tag(slot)) != tag
+                or sent is None or not reconnect.same(sent, reconnect.compose(pos, rot, sca))):
+            changes["tag"] = reconnect.with_place(tag, pos, rot, sca)
         return changes
+
+    def _update_slot(self, sid, changes):
+        """A new parent goes first, on its own: the transform is relative to it."""
+        if "parent" in changes:
+            self.q.update_slot(sid, parent=changes.pop("parent"))
+        self.q.update_slot(sid, **changes)
 
     def _source(self, src, depsgraph):
         """Mesh data, materials, collider kind and box of an instanced source object (cached per sync)."""
@@ -1042,17 +1134,31 @@ class Syncer:
         self.baked: dict[tuple, lightbake.BakedMaterial] = {}
         self.mats_replaced: set[str] = set()
         self.jobs: list[_Job] = []
-        self.load(collection.name)
+        objs = synced_objects(collection)
+        self.load(collection.name, {convert.setting(o, "reso_uid", "") for o in objs} - {""})
+        obj_uids = ensure_uids(objs)
+        in_set = set(objs)
+
+        def depth(o):
+            d = 0
+            while o.parent in in_set:
+                o, d = o.parent, d + 1
+            return d
+
         cache_key = (self.link.url, collection.name)
+        # a file that knows none of the build was closed without saving after it synced: its places are outdated. Not
+        # so when this Blender session synced it: then an undo took the uids away, and the places are what it went back to
+        unsaved = cache_key not in _CACHE and not any(u in self.objects for u in obj_uids.values())
+        recognized = self.recognize(obj_uids, self.objects, bpy.data.objects)
+        if self.pull_moves(sorted(objs, key=depth), obj_uids, recognized if unsaved else frozenset()):
+            depsgraph = scatter.settled_depsgraph()
         prev = _CACHE.get(cache_key)
         seq = _seq  # edits up to here are what this sync sends; later ones stay dirty for the next
         if _tracking and prev and self.root_existed and prev["root"] == self.root["id"]:
             self.cache = prev["objs"]
-            self.dirty = self.dirty | dirty_since(prev["seq"])
+            self.dirty = self.dirty | dirty_since(prev["seq"]) | recognized
 
-        objs = synced_objects(collection)
         self.avatar_lamps = [o for o in objs if lamps.mode(o) == "AVATARS" and is_active(o)]
-        obj_uids = ensure_uids(objs)
         mats = {m for o in objs for m in map(convert.slot_material, o.material_slots) if m}
         # scatter layers bring their sources' materials (merged meshes carry them; instances use them)
         self.instances: dict[str, list] = {}
@@ -1069,7 +1175,8 @@ class Syncer:
                     self.instances.setdefault(inst.parent.original.name, []).append(
                         (inst.object.original, inst.matrix_world.copy()))  # iterator refs die after the loop
         mat_uids = ensure_uids(sorted(mats, key=lambda m: m.name))
-        in_set = set(objs)
+        # blended and baked materials have longer uids, made from these
+        self.recognize(mat_uids, {u: s for u, s in self.materials.items() if len(u) == 12}, bpy.data.materials)
         # assets: materials first, so a material replaced because lit/unlit flipped is known before any object
         # decides whether its renderer needs rebuilding
         for m in sorted(mats, key=lambda m: m.name):
@@ -1078,12 +1185,6 @@ class Syncer:
         for cid, type_name in self.offset_resets:
             self.set_members(cid, type_name, {"TextureOffset": f2(0.0, 0.0)})
         self.offset_resets = []
-
-        def depth(o):
-            d = 0
-            while o.parent in in_set:
-                o, d = o.parent, d + 1
-            return d
 
         # objects and chunks: slots first (new ones get client IDs, so children can name them as parent)
         slot_of: dict = {}

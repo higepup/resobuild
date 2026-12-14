@@ -37,6 +37,8 @@ scatter objects (GN), water, props ───────────┤      ├
 
 All modules are in `resobuild/`.
 
+**`reconnect`**: finds earlier syncs' slots and where they are now. See [Connecting again](#connecting-again).
+
 **`link`**: minimal synchronous ResoniteLink client. RFC 6455 WebSocket over a plain socket (`ws://` only),
 JSON text frames, binary payload frames for imports. Request/response matching by `messageId`. Helpers for
 ResoniteLink member value shapes (`f`, `b`, `ref`, `enum`, `colorx`, ...), client-assigned IDs, `batch()`
@@ -144,7 +146,7 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 | `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`) | `PBS_Metallic`, `UnlitMaterial`, `PBS_ColorSplatMetallic` or, for a material with baked light (uid `<material uid>l<hash>`), `PBS_MultiUV_Metallic` |
 | `rb:pan:<settings hash>` | `Scroll`, child of a material whose texture scrolls | `Panner2D` |
 | `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
-| `rb:obj:<object uid>:<config hash>` | one per Blender object, nested by parenting | `MeshRenderer` (`SkinnedMeshRenderer` with blendshapes), `MeshCollider` or `BoxCollider` |
+| `rb:obj:<object uid>:<config hash>:<transform>` | one per Blender object, nested by parenting | `MeshRenderer` (`SkinnedMeshRenderer` with blendshapes), `MeshCollider` or `BoxCollider` |
 | `rb:chunk:<i_j>:<hash>` | child of a chunked object, one per chunk | `MeshRenderer`, `MeshCollider`, `LODGroup` |
 | `rb:lod:<n>` | child of a chunk, LOD level 1 or 2 | `MeshRenderer` |
 | `rb:light:<settings hash>` | `Light`, child of a lamp's slot | `Light` |
@@ -153,6 +155,8 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 - **Object and material uids** are 12 hex characters stored on the Blender data block (`reso_uid`, saved in the
   .blend). Duplicates copy the property, so when two blocks share a uid the one with the shortest name keeps it
   and the others get new ones.
+- **The transform in an object's tag** is the position, rotation and scale sync gave the slot, relative to its
+  parent's slot. See [Connecting again](#connecting-again).
 - **The hash in a tag** says what the slot was built from. For objects it covers the mesh hash, the materials,
   collision-only, collider kind, box size and chunk size. A changed hash means rebuild the components; anything
   else (move, rename, hide, reparent, blendshape weights) is a slot or component update.
@@ -161,6 +165,28 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
   visibility only, so hiding a `_col` object to work doesn't take its collider away. An object that isn't in the
   view layer at all (an excluded collection picked explicitly as the Collection) follows render visibility only.
   Hiding with the eye icon sends only a scene update, so auto-sync compares a visibility signature to notice it.
+
+### Connecting again
+
+A sync finds what earlier ones left in the world (`reconnect`), so nothing is sent twice:
+
+- **Root.** Looked up by name at the world root. If it isn't there, the whole slot tree is read once (no components):
+  the `rb:root` with that name anywhere, else the one whose object uids are mostly this collection's (it or the
+  collection was renamed; it gets the right name again). A root named after another collection in the file is left
+  to that one. The ID of a root that isn't at the world root is remembered for the session.
+- **Objects** are matched by uid. If one that had a uid isn't under the root, the same tree is searched for a slot
+  parented elsewhere (other builds excluded); it goes back under the build at the place it had in the world. Of
+  several slots with one uid (copies made in Resonite) the first that wasn't moved counts; the others are left alone.
+- **Lost uids.** They are only kept when the .blend is saved, and an undo can take them away. An object or material
+  whose uid isn't in the world takes over the uid of the slot with its name, if no other block has that uid and the
+  name is unique. The hashes then match too, so nothing is rebuilt.
+- **Moves in Resonite.** The slot's place, the one in its tag and the object's in Blender are compared
+  (`Syncer.pull_moves`, before anything is converted). Only the slot moved: the object is moved in Blender. The
+  object moved, or both did: Blender's place is sent. Tags without a transform (older versions) can't tell, so
+  Blender's place is sent. In a file that knew none of the build's uids and wasn't synced in this session (closed
+  without saving), the world's places count.
+
+Opening a .blend drops change tracking and remembered roots (`sync.forget`).
 
 ### Blendshapes
 
