@@ -933,6 +933,15 @@ class RESOBUILD_OT_clear_light(_Base, bpy.types.Operator):
         return self._run(context, work)
 
 
+def fold(layout, scene, name, text) -> bool:
+    """A heading with a triangle that opens and closes what follows; returns whether it is open."""
+    is_open = getattr(scene, name)
+    row = layout.row()
+    row.alignment = "LEFT"
+    row.prop(scene, name, text=text, icon="TRIA_DOWN" if is_open else "TRIA_RIGHT", emboss=False)
+    return is_open
+
+
 class RESOBUILD_PT_light(bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -977,9 +986,9 @@ class RESOBUILD_PT_light(bpy.types.Panel):
             mats = [m for m in dict.fromkeys(map(convert.slot_material, obj.material_slots)) if m]
             if mats:
                 sub = box.column(align=True)
-                sub.label(text="React to real lights:")
-                for m in mats:
-                    sub.prop(m, "reso_light_react", text=m.name)
+                if fold(sub, s, "reso_show_react", "React to real lights"):
+                    for m in mats:
+                        sub.prop(m, "reso_light_react", text=m.name)
             box.operator("resobuild.clear_light", icon="X")
 
 
@@ -1028,6 +1037,8 @@ def register():
                                            "kinds is sent twice"),
             ("LINEAR", "Linear", "Smooth on every material"), ("CLOSEST", "Closest", "Hard pixels on every material")],
         description="Filtering of the baked maps in Resonite. No new bake needed"))
+    prop(T.Scene, "reso_show_react", P.BoolProperty(
+        name="React to Real Lights", description="Show how each material reacts to lights in Resonite"))
     prop(T.Scene, "reso_light_split", P.BoolProperty(
         name="One Map per Material", default=False,
         description="Give every material its own light map, laid out like its texture (with extra copies beside it where "

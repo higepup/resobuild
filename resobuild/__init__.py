@@ -208,8 +208,9 @@ if bpy is not None:
 
     # ------------------------------------------------------------------ UI
     def _draw_materials(layout, context):
-        """Every material of the selected objects with its own settings; with several, a row above sets them all."""
-        from . import convert, pan
+        """Every material of the selected objects with its own settings; with several, a row above sets them all
+        and the list folds away."""
+        from . import convert, lightbake, pan
         mats = _target_materials(context)
         if len(mats) > 1:
             col = layout.column(align=True)
@@ -220,7 +221,8 @@ if bpy is not None:
                 on = bool(able) and all(getattr(m, key) for m in able)
                 op = row.operator("resobuild.material_setting", text=label, depress=on)
                 op.setting, op.value, op.source = key, not on, ""
-            layout.separator()
+            if not lightbake.fold(layout, context.scene, "reso_show_materials", "Each material"):
+                return
         for m in mats:
             col = layout.column(align=True)
             col.label(text=m.name, icon_value=layout.icon(m))
@@ -301,6 +303,8 @@ if bpy is not None:
               description="What to sync (empty: the whole scene)"))
         _prop(T.Scene, "reso_auto", BoolProperty(name="Auto-sync", default=False,
               description="Sync shortly after each edit (waits while you are in Edit/Sculpt/Paint mode)"))
+        _prop(T.Scene, "reso_show_materials", BoolProperty(name="Each Material", default=False,
+              description="Show the settings of every material of the selected objects"))
         _prop(T.Scene, "reso_status", StringProperty(name="Status", options={"SKIP_SAVE"}))
         _prop(T.Object, "reso_collider", EnumProperty(name="Collider", items=[
             ("none", "None", "No collider"),
