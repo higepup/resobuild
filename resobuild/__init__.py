@@ -46,20 +46,72 @@ if bpy is not None:
             self.report({"INFO"} if ok else {"ERROR"}, msg)
             return {"FINISHED"} if ok else {"CANCELLED"}
 
+    def _target_objects(context):
+        """The selected objects, the active one first (only the active one if nothing is selected)."""
+        active = context.active_object
+        objs = list(context.selected_objects) or [active] * (active is not None)
+        return sorted(objs, key=lambda o: o != active)
+
+    def _target_materials(context):
+        """Every editable material of those objects, once each, in slot order."""
+        from . import convert
+        # slot_material: a blended terrain's slots hold preview materials; the layer materials are what counts
+        mats = dict.fromkeys(m for o in _target_objects(context) for m in map(convert.slot_material, o.material_slots))
+        return [m for m in mats if m is not None and m.library is None]
+
     class RESOBUILD_OT_pixel_setup(bpy.types.Operator):
         bl_idname = "resobuild.pixel_setup"
         bl_label = "Pixel-sharp textures"
-        bl_description = "Set every Image Texture node in the active object's materials to Closest interpolation"
+        bl_description = ("Set every Image Texture node in all materials of the selected objects to Closest "
+                          "interpolation (the active object's if nothing is selected)")
+        bl_options = {"REGISTER", "UNDO"}
 
         def execute(self, context):
+            from . import splat
+            objs = _target_objects(context)
+            mats = [m for m in _target_materials(context) if m.node_tree]
             n = 0
-            for slot in context.active_object.material_slots if context.active_object else []:
-                if slot.material and slot.material.node_tree:
-                    for node in slot.material.node_tree.nodes:
-                        if node.type == "TEX_IMAGE":
-                            node.interpolation = "Closest"
-                            n += 1
-            self.report({"INFO"}, f"{n} texture node(s) set to Closest")
+            for mat in mats:
+                for node in mat.node_tree.nodes:
+                    if node.type == "TEX_IMAGE":
+                        node.interpolation = "Closest"
+                        n += 1
+            for o in objs:
+                if o.type == "MESH" and o.reso_surface.blend:
+                    splat.schedule(o)  # its preview copies the layer materials' interpolation
+            self.report({"INFO"}, f"{n} texture node(s) in {len(mats)} material(s) set to Closest")
+            return {"FINISHED"}
+
+    _MATERIAL_SETTINGS = (("reso_unlit", "Unlit"), ("reso_cutout", "Cutout"), ("reso_alpha", "Transparent"),
+                          ("reso_pan", "Scroll"))
+
+    class RESOBUILD_OT_material_setting(bpy.types.Operator):
+        bl_idname = "resobuild.material_setting"
+        bl_label = "Set on all materials"
+        bl_options = {"REGISTER", "UNDO"}
+        setting: EnumProperty(name="Setting", items=[(k, label, "") for k, label in _MATERIAL_SETTINGS])
+        value: BoolProperty(name="On", default=True)
+        source: StringProperty(name="Copy From", options={"HIDDEN"},
+                               description="Material whose scroll values the others get (empty: each keeps its own)")
+
+        @classmethod
+        def description(cls, context, properties):
+            if properties.source:
+                return (f"Scroll all materials of the selected objects like {properties.source}: "
+                        "same speed, repeat and ping pong")
+            label = dict(_MATERIAL_SETTINGS)[properties.setting]
+            return f"Turn {label} {'on' if properties.value else 'off'} for all materials of the selected objects"
+
+        def execute(self, context):
+            from . import convert, pan
+            mats = _target_materials(context)
+            if self.setting == "reso_pan" and self.value:
+                mats = [m for m in mats if convert.texture_node(m)]  # nothing to scroll without an image
+                pan.copy_settings(next((m for m in mats if m.name == self.source), None), mats)
+            for m in mats:
+                setattr(m, self.setting, self.value)
+            self.report({"INFO"}, f"{dict(_MATERIAL_SETTINGS)[self.setting]} {'on' if self.value else 'off'} "
+                                  f"for {len(mats)} material(s)")
             return {"FINISHED"}
 
     class RESOBUILD_OT_add_terrain(bpy.types.Operator):
@@ -115,9 +167,10 @@ if bpy is not None:
         if _convert.measuring_shapes:  # a sync is moving shape keys to measure them; nothing was edited
             return
         _sync.note_updates(depsgraph)  # change tracking for every sync, auto or manual
-        from . import splat as _splat, viz as _viz
+        from . import scatter as _scatter, splat as _splat, viz as _viz
         _viz.note_updates(depsgraph)
         _splat.note_updates(depsgraph)  # blend previews follow terrain edits
+        _scatter.note_updates(depsgraph)  # spacing follows the size of the scattered objects
         if _auto["busy"] or not getattr(scene, "reso_auto", False):
             return
         if not any(isinstance(u.id, _RELEVANT) for u in depsgraph.updates):
@@ -154,6 +207,32 @@ if bpy is not None:
         return None
 
     # ------------------------------------------------------------------ UI
+    def _draw_materials(layout, context):
+        """Every material of the selected objects with its own settings; with several, a row above sets them all."""
+        from . import convert, pan
+        mats = _target_materials(context)
+        if len(mats) > 1:
+            col = layout.column(align=True)
+            col.label(text=f"All {len(mats)} materials", icon="MATERIAL")
+            row = col.row(align=True)
+            for key, label in _MATERIAL_SETTINGS:
+                able = [m for m in mats if key != "reso_pan" or convert.texture_node(m)]
+                on = bool(able) and all(getattr(m, key) for m in able)
+                op = row.operator("resobuild.material_setting", text=label, depress=on)
+                op.setting, op.value, op.source = key, not on, ""
+            layout.separator()
+        for m in mats:
+            col = layout.column(align=True)
+            col.label(text=m.name, icon_value=layout.icon(m))
+            row = col.row(align=True)
+            for key, label in _MATERIAL_SETTINGS:
+                row.prop(m, key, text=label, toggle=True)
+            if m.reso_pan:
+                pan.draw(col, m)
+                if len(mats) > 1 and convert.texture_node(m):
+                    op = col.operator("resobuild.material_setting", text="Use this scroll for all", icon="DUPLICATE")
+                    op.setting, op.value, op.source = "reso_pan", True, m.name
+
     class RESOBUILD_PT_panel(bpy.types.Panel):
         bl_space_type = "VIEW_3D"
         bl_region_type = "UI"
@@ -183,15 +262,7 @@ if bpy is not None:
                     r.prop(obj, "reso_lod")
                     r.prop(obj, "reso_lod_cull")
                 box.operator("resobuild.pixel_setup", icon="TEXTURE")
-                mat = obj.active_material
-                if mat is not None and isinstance(mat.get("rb_preview_of"), bpy.types.Material):
-                    mat = mat["rb_preview_of"]  # a blend preview stands for its layer material
-                if mat:
-                    box.label(text=mat.name, icon="MATERIAL")
-                    row = box.row()
-                    row.prop(mat, "reso_unlit")
-                    row.prop(mat, "reso_cutout")
-                    row.prop(mat, "reso_alpha")
+                _draw_materials(box, context)
             if obj and obj.type in {"MESH", "CURVE"}:
                 from . import surface
                 surface.draw_brush(layout, obj)
@@ -212,7 +283,8 @@ if bpy is not None:
                 from . import scatter
                 scatter.draw(layout, obj)
 
-    _classes = (RESOBUILD_OT_sync, RESOBUILD_OT_pixel_setup, RESOBUILD_OT_add_terrain, RESOBUILD_PT_panel)
+    _classes = (RESOBUILD_OT_sync, RESOBUILD_OT_pixel_setup, RESOBUILD_OT_material_setting,
+                RESOBUILD_OT_add_terrain, RESOBUILD_PT_panel)
     _props = []
 
     def _prop(owner, name, value):
@@ -249,7 +321,8 @@ if bpy is not None:
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
-        from . import assets, scatter, stack, surface, viz, water
+        from . import assets, pan, scatter, stack, surface, viz, water
+        pan.register()
         for c in assets.classes:
             bpy.utils.register_class(c)
         stack.register()
@@ -274,7 +347,8 @@ if bpy is not None:
             bpy.app.timers.unregister(_auto_tick)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
-        from . import assets, scatter, stack, surface, viz, water
+        from . import assets, pan, scatter, stack, surface, viz, water
+        pan.unregister()
         viz.unregister()
         water.unregister()
         scatter.unregister()

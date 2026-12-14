@@ -42,6 +42,7 @@ TYPES = [
     ("PATH", "Path / River", "Flatten or carve along a curve object"),
     ("RIDGE", "Ridge", "Raise a ridge along a curve object"),
 ]
+NOISES = {"FBM", "RIDGED", "BILLOW", "WORLEY"}
 GENERATORS = {"FBM", "RIDGED", "BILLOW", "WORLEY", "ISLAND", "IMAGE", "CONSTANT"}
 BLENDS = [("ADD", "Add", ""), ("MAX", "Max", ""), ("MIN", "Min", ""), ("MULTIPLY", "Multiply", ""),
           ("REPLACE", "Replace", "Lerp to this layer by opacity and mask")]
@@ -49,10 +50,18 @@ MASKS = [("NONE", "None", ""), ("HEIGHT", "Height", "Only between two heights"),
          ("SLOPE", "Slope", "Only between two slope angles (degrees)"), ("NOISE", "Noise", "Patchy noise mask")]
 
 
+def _layers_changed(obj):
+    """Generate (Auto Generate on) and keep the layer thumbnails in step with the settings either way."""
+    if obj.reso_stack.auto:
+        generate(obj)
+    from . import viz
+    viz.schedule_live(obj)
+
+
 def _changed(self, context):
     obj = self.id_data
-    if isinstance(obj, bpy.types.Object) and obj.reso_stack.auto:
-        generate(obj)
+    if isinstance(obj, bpy.types.Object):
+        _layers_changed(obj)
 
 
 class HeightLayer(bpy.types.PropertyGroup):
@@ -68,6 +77,10 @@ class HeightLayer(bpy.types.PropertyGroup):
                          description="Feature size in metres")
     octaves: IntProperty(name="Detail", default=6, min=1, max=12, update=_changed)
     seed: IntProperty(name="Seed", default=0, update=_changed)
+    offset_x: FloatProperty(name="Offset X", default=0.0, unit="LENGTH", update=_changed,
+                            description="Slide the noise (and this layer's noise mask) along X, in metres")
+    offset_y: FloatProperty(name="Y", default=0.0, unit="LENGTH", update=_changed,
+                            description="Slide the noise (and this layer's noise mask) along Y, in metres")
     warp: FloatProperty(name="Warp", default=0.0, min=0.0, unit="LENGTH", update=_changed,
                         description="Domain warp amount in metres (twists the shapes)")
     image: PointerProperty(name="Image", type=bpy.types.Image, update=_changed)
@@ -166,13 +179,22 @@ def _curve_points(curve_obj, terrain_obj, samples_per_segment=8):
         ev.to_mesh_clear()
 
 
+def _noise_xy(field, ly):
+    """Coordinates to sample the layer's noise at: the pattern moves by +offset."""
+    if not ly.offset_x and not ly.offset_y:
+        return field
+    x, y = field.xy
+    return x - ly.offset_x, y - ly.offset_y
+
+
 def _layer_mask(field, ly):
     if ly.mask == "HEIGHT":
         return hf.band(field.h, ly.mask_lo, ly.mask_hi)
     if ly.mask == "SLOPE":
         return hf.band(hf.slope(field), ly.mask_lo, ly.mask_hi)
     if ly.mask == "NOISE":
-        return hf.band(hf.mask_noise(field, ly.mask_scale, seed=ly.seed + 991), 0.5 - 0.1, 0.5 + 0.1)
+        return hf.band(hf.mask_noise(_noise_xy(field, ly), ly.mask_scale, seed=ly.seed + 991),
+                       0.5 - 0.1, 0.5 + 0.1)
     return None
 
 
@@ -180,9 +202,9 @@ def _apply(field, ly, world_seed, terrain_obj, bounds):
     seed = ly.seed + world_seed
     k = ly.kind
     if k in GENERATORS:
-        xy = field
-        if ly.warp > 0 and k not in ("ISLAND", "IMAGE", "CONSTANT"):
-            xy = hf.domain_warp(field, amount=ly.warp, scale=ly.scale, octaves=4, seed=seed + 101)
+        xy = _noise_xy(field, ly) if k in NOISES else field
+        if ly.warp > 0 and k in NOISES:
+            xy = hf.domain_warp(xy, amount=ly.warp, scale=ly.scale, octaves=4, seed=seed + 101)
         if k == "FBM":
             v = hf.fbm(xy, ly.scale, ly.octaves, seed=seed) * ly.height
         elif k == "RIDGED":
@@ -332,7 +354,7 @@ def generate(obj, force=False) -> dict:
     if tiled:  # snapshots for the visualisation from a quick coarse untiled pass
         evaluate(obj, record=snapshots, cell=max(sx, sy) / 256, allow_tiles=False)
     from . import viz
-    viz.store(obj, snapshots, (x0, y0, sx, sy))
+    viz.store(obj, snapshots, (x0, y0, sx, sy), params=h)
     me = obj.data
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
@@ -614,8 +636,7 @@ class RESOBUILD_OT_stack_add(bpy.types.Operator):
         ly.name = dict((t[0], t[1]) for t in TYPES)[self.kind]
         s.layers.move(len(s.layers) - 1, min(s.active + 1, len(s.layers) - 1))
         s.active = min(s.active + 1, len(s.layers) - 1)
-        if s.auto:
-            generate(obj)
+        _layers_changed(obj)
         return {"FINISHED"}
 
 
@@ -630,8 +651,7 @@ class RESOBUILD_OT_stack_remove(bpy.types.Operator):
         if s.layers:
             s.layers.remove(s.active)
             s.active = max(0, min(s.active, len(s.layers) - 1))
-            if s.auto:
-                generate(obj)
+            _layers_changed(obj)
         return {"FINISHED"}
 
 
@@ -648,8 +668,7 @@ class RESOBUILD_OT_stack_move(bpy.types.Operator):
         if 0 <= j < len(s.layers):
             s.layers.move(s.active, j)
             s.active = j
-            if s.auto:
-                generate(obj)
+            _layers_changed(obj)
         return {"FINISHED"}
 
 
@@ -710,6 +729,10 @@ def draw(layout, obj):
         col.prop(ly, "opacity")
     for f_ in FIELDS.get(ly.kind, ()):
         col.prop(ly, f_)
+    if ly.kind in NOISES or ly.mask == "NOISE":
+        r = col.row(align=True)
+        r.prop(ly, "offset_x")
+        r.prop(ly, "offset_y")
     col.prop(ly, "mask")
     if ly.mask != "NONE":
         r = col.row(align=True)

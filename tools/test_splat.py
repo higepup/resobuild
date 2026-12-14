@@ -442,6 +442,21 @@ check("height floor covers a 4-way blend at the default Transition (4 * 0.05 <= 
 cmap_paths = {os.path.basename(m["filePath"]) for m in WORLD.imports if m.get("$type") == "importTexture2DFile"}
 check("colour maps are PNG files in the temp folder", len(cmap_paths) >= len(splats) + 1)
 
+
+def shader_sees(q):
+    """What Resonite's shader reads from a DirectLoad texture: RGB decoded as sRGB, alpha as it is."""
+    v = q / 255.0
+    v[..., :3] = np.where(v[..., :3] <= 0.04045, v[..., :3] / 12.92, ((v[..., :3] + 0.055) / 1.055) ** 2.4)
+    return v
+
+
+ramp4 = np.repeat(np.arange(256, dtype=np.uint8)[None, :, None], 4, axis=2)
+err = np.abs(shader_sees(splat.srgb_encoded(ramp4)) - ramp4 / 255.0).max()
+check("encoded maps reach the shader as the planned values", err < 0.006, err)
+sent = {tex_tag(c["members"]["ColorMap"]["targetId"]).split(":")[2] for c in splats.values()}
+check("the weight maps sent are the encoded ones", sent == {
+    os.path.basename(convert.png_file(splat.srgb_encoded(ss.rgba)))[:-4] for ss in all_sets})
+
 renderers = comps("MeshRenderer")
 chunk_r = [c for c in renderers.values() if (WORLD.slots[c["slot"]]["tag"] or "").startswith("rb:chunk:")]
 lod_r = [c for c in renderers.values() if (WORLD.slots[c["slot"]]["tag"] or "").startswith("rb:lod:")]
@@ -460,12 +475,25 @@ check("other steep faces use the layer materials", all(WORLD.comps[x]["type"].en
 
 n_imports = len(WORLD.imports)
 st = sync.sync(URL, None, log=lambda *x: None)
+texs = [c for c in WORLD.comps.values() if c["type"].endswith("StaticTexture2D")]
+check("uncompressed textures load directly from their file", len(texs) > 0 and all(
+    c["members"]["DirectLoad"]["value"] == c["members"]["Uncompressed"]["value"] for c in texs)
+    and any(c["members"]["DirectLoad"]["value"] for c in texs))
 check("a second sync sends nothing", len(WORLD.imports) == n_imports and "materials changed" not in st
       and "chunks sent" not in st, st)
 sync.set_tracking(True)  # forget the cache: a full conversion must find nothing to change either
 st = sync.sync(URL, None, log=lambda *x: None)
 check("a full re-conversion sends nothing", len(WORLD.imports) == n_imports and "materials changed" not in st
       and "chunks sent" not in st, st)
+
+old = [c for c in texs if c["members"]["DirectLoad"]["value"]]
+for c in old:
+    c["members"]["DirectLoad"] = {"$type": "bool", "value": False}  # as sent before sync used DirectLoad
+st = sync.sync(URL, None, log=lambda *x: None)
+check("textures from an older sync are switched to DirectLoad, without importing them again",
+      all(c["members"]["DirectLoad"]["value"] for c in old) and st.get("textures fixed") == len(old)
+      and len(WORLD.imports) == n_imports, st)
+check("only once", "textures fixed" not in sync.sync(URL, None, log=lambda *x: None))
 
 print("layer edit")
 # a Dirt patch on flat top faces (paint wins over every rule, so pick a spot without steep faces)

@@ -143,6 +143,21 @@ check("road is much smoother than the ground it crosses", rough(along) < 0.5 * r
 across = field.sample(np.zeros(5) + 0.0, np.linspace(-2, 2, 5))
 check("road bed is flat across (< 0.5 m over its width)", np.ptp(across) < 0.5, float(np.ptp(across)))
 
+# Offset X/Y slides a noise layer, with its warp and noise mask, without changing its shape
+reset()
+bpy.ops.resobuild.add_terrain(size=64, preset="ROLLING")
+t = bpy.context.active_object
+s = t.reso_stack
+for kind in ("FBM", "RIDGED", "BILLOW", "WORLEY"):
+    s.layers.clear()
+    ly = s.layers.add()
+    ly.kind, ly.scale, ly.warp, ly.mask, ly.mask_scale = kind, 30.0, 8.0, "NOISE", 25.0
+    a = stack.evaluate(t, cell=1.0).h
+    ly.offset_x, ly.offset_y = 10.0, -6.0
+    b = stack.evaluate(t, cell=1.0).h
+    check(f"offset slides {kind} by +X, +Y", np.abs(a).max() > 0.5 and np.abs(b - a).max() > 0.5
+          and np.allclose(b[:-6, 10:], a[6:, :-10], atol=1e-3), float(np.abs(b[:-6, 10:] - a[6:, :-10]).max()))
+
 # tiling: a terrain bigger than the tile size is generated in tiles without seams
 reset()
 bpy.ops.resobuild.add_terrain(size=160, preset="ROLLING", cell=2.0)

@@ -446,34 +446,44 @@ def slot_material(slot):
     return src if isinstance(src, bpy.types.Material) else m
 
 
+def _color_socket(mat):
+    """(input socket the material's colour comes from, whether its shader is unlit); (None, False) without one."""
+    if mat is None or not mat.use_nodes or not mat.node_tree:
+        return None, False
+    out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
+    surf = out.inputs["Surface"].links[0].from_node if out and out.inputs["Surface"].links else None
+    if surf is not None and surf.type == "BSDF_PRINCIPLED":
+        return surf.inputs["Base Color"], False
+    if surf is not None and surf.type in ("EMISSION", "BACKGROUND"):
+        return surf.inputs["Color"], True
+    return None, False
+
+
+def texture_node(mat):
+    """The Image Texture node whose image sync sends for this material, or None."""
+    socket, _ = _color_socket(mat)
+    return _upstream_image(socket) if socket is not None else None
+
+
 def material_info(mat) -> MaterialInfo:
     info = MaterialInfo(name=mat.name if mat else "Default")
     if mat is None:
         info.key = "default"
         return info
     rgba = tuple(mat.diffuse_color)
-    color_socket = None
-    if mat.use_nodes and mat.node_tree:
-        out = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output), None)
-        surf = out.inputs["Surface"].links[0].from_node if out and out.inputs["Surface"].links else None
-        if surf is not None:
-            if surf.type == "BSDF_PRINCIPLED":
-                color_socket = surf.inputs["Base Color"]
-            elif surf.type in ("EMISSION", "BACKGROUND"):
-                color_socket = surf.inputs["Color"]
-                info.unlit = True
-            if color_socket is not None and not color_socket.is_linked:
-                rgba = tuple(color_socket.default_value)
-            if color_socket is not None:
-                tex = _upstream_image(color_socket)
-                if tex:
-                    info.image = tex.image
-                    info.point_filter = tex.interpolation == "Closest"
-                    if color_socket.is_linked:
-                        rgba = (1.0, 1.0, 1.0, 1.0)
-            alpha_in = surf.inputs.get("Alpha") if surf.type == "BSDF_PRINCIPLED" else None
-            if alpha_in is not None and not alpha_in.is_linked:
-                rgba = rgba[:3] + (float(alpha_in.default_value),)
+    color_socket, info.unlit = _color_socket(mat)
+    if color_socket is not None:
+        if not color_socket.is_linked:
+            rgba = tuple(color_socket.default_value)
+        tex = _upstream_image(color_socket)
+        if tex:
+            info.image = tex.image
+            info.point_filter = tex.interpolation == "Closest"
+            rgba = (1.0, 1.0, 1.0, 1.0)
+        surf = color_socket.node
+        alpha_in = surf.inputs.get("Alpha") if surf.type == "BSDF_PRINCIPLED" else None
+        if alpha_in is not None and not alpha_in.is_linked:
+            rgba = rgba[:3] + (float(alpha_in.default_value),)
     info.unlit = info.unlit or bool(setting(mat, "reso_unlit", False))
     info.alpha_clip = bool(setting(mat, "reso_cutout", False))
     info.alpha_blend = bool(setting(mat, "reso_alpha", False))

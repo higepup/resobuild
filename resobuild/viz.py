@@ -1,7 +1,8 @@
 """Visualisation: see what the terrain layers do and what the generator knows, without changing the terrain.
 
 * Layer snapshots: every Generate keeps, per layer, its own output (what it added or removed), its mask and the
-  terrain after it. They become small thumbnails in the layer list and the layer panel.
+  terrain after it. They become small thumbnails in the layer list and the layer panel. Between generates, a
+  layer edit refreshes the thumbnails (only those) from a quick coarse evaluation.
 * Terrain overlay: a GPU shader drawn over the terrain in the 3D view (any shading mode). It colours the terrain
   by a channel (height, slope, flow, sediment, wetness, curvature, the selected layer's output / mask / result,
   surface layers, Resonite chunks) with optional contour lines and a colour-bar legend. It never touches the mesh
@@ -42,9 +43,13 @@ _PROP = "_rb_viz"     # object custom property with the saved snapshots (leading
 _TOKEN = "_rb_viz_token"  # object custom property naming this object's record and thumbnails (survives renames)
 ARRAYS = ("delta", "mask", "after")
 
+LIVE_CELLS = 128     # cells across for the coarse evaluation behind live thumbnails
+
+_live: dict[str, str] = {}       # token -> settings hash its thumbnails show, when they aren't the record's
+_pending: set[str] = set()       # names of objects whose thumbnails may be out of date
 _records: dict[str, dict] = {}   # token -> {"bounds": (x0, y0, sx, sy), "layers": {index: snapshot}}
 _state = {"dirty": True, "key": None, "batch": None, "range": (0.0, 1.0), "kind": "continuous",
-          "handlers": None, "shader": None, "thumb_timer": False}
+          "handlers": None, "shader": None, "thumb_timer": False, "live_timer": False, "live_cost": 0.0}
 
 
 # ------------------------------------------------------------------------------------------- snapshots
@@ -76,12 +81,13 @@ def _encode(rec):
             elif isinstance(v, (bool, int, float, str)):
                 d[k] = v
         layers[str(index)] = d
-    return {"version": 1, "bounds": [float(b) for b in rec["bounds"]], "layers": layers}
+    return {"version": 1, "bounds": [float(b) for b in rec["bounds"]], "params": rec.get("params", ""),
+            "layers": layers}
 
 
 def _decode(data):
     import zlib
-    rec = {"bounds": tuple(float(b) for b in data["bounds"]), "layers": {}}
+    rec = {"bounds": tuple(float(b) for b in data["bounds"]), "params": data.get("params", ""), "layers": {}}
     for key, d in data["layers"].items():
         snap = {k: d[k] for k in d.keys() if k not in ARRAYS and not k.endswith("_shape")}
         for k in ARRAYS:
@@ -96,13 +102,15 @@ def _decode(data):
     return rec
 
 
-def store(obj, snapshots, bounds):
+def _layer_dict(snapshots):
+    return {snap["index"]: {k: (_shrink(v) if k in ARRAYS else v) for k, v in snap.items()} for snap in snapshots}
+
+
+def store(obj, snapshots, bounds, params=""):
     """Keep this generate's layer snapshots (from stack.evaluate), save them in the object and refresh the
-    thumbnails. Each generate gets a new token, so duplicates of the object keep their own (old) snapshots."""
+    thumbnails. params: hash of the stack settings they were made with. Each generate gets a new token, so duplicates of the object keep their own (old) snapshots."""
     import uuid
-    rec = {"bounds": bounds, "layers": {}}
-    for snap in snapshots:
-        rec["layers"][snap["index"]] = {k: (_shrink(v) if k in ARRAYS else v) for k, v in snap.items()}
+    rec = {"bounds": bounds, "params": params, "layers": _layer_dict(snapshots)}
     old = _token(obj)
     token = uuid.uuid4().hex[:12]
     try:
@@ -112,6 +120,7 @@ def store(obj, snapshots, bounds):
         print("ResoBuild: could not save layer snapshots:", e)
         token = old or token
     _records[token] = rec
+    _live.pop(token, None)
     if old and old != token:
         _forget(old)
     try:
@@ -126,6 +135,7 @@ def _forget(token):
     if any(o.get(_TOKEN) == token for o in bpy.data.objects):
         return
     _records.pop(token, None)
+    _live.pop(token, None)
     for img in [i for i in bpy.data.images if i.name.startswith(f".RB {token} ")]:
         try:
             bpy.data.images.remove(img)
@@ -261,7 +271,7 @@ def restore_thumbnails(objects=None):
     n = 0
     for obj in (bpy.data.objects if objects is None else objects):
         token = _token(obj)
-        if token is None or obj.get(_PROP) is None:
+        if token is None or token in _live or obj.get(_PROP) is None:
             continue
         rec = record(obj)
         if not rec or not rec["layers"]:
@@ -277,30 +287,117 @@ def restore_thumbnails(objects=None):
     return n
 
 
+def _redraw_all():
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            area.tag_redraw()
+
+
 def _thumb_timer():
     _state["thumb_timer"] = False
     if restore_thumbnails():
-        for win in bpy.context.window_manager.windows:
-            for area in win.screen.areas:
-                area.tag_redraw()
+        _redraw_all()
     return None
+
+
+# Live thumbnails: the layers changed but the terrain wasn't generated. The record (and so the overlay, which colours
+# the terrain as it is) stays that of the last generate; only the thumbnail images change.
+def refresh_live(obj):
+    """Make obj's thumbnails match its current layer settings without touching the terrain. Returns True when they
+    changed."""
+    import uuid
+
+    from . import stack
+    if obj.type != "MESH" or not len(obj.data.vertices):
+        return False
+    s = obj.reso_stack
+    token, rec = _token(obj), record(obj)
+    bounds = stack._bounds(obj)
+    params = stack._params_hash(obj, bounds)
+    shown = _live.get(token) or (rec.get("params") if rec else None)
+    if shown == params:  # a record saved before settings hashes existed has "", so it always refreshes once
+        return False
+    if token is None or any(o is not obj and o.get(_TOKEN) == token for o in bpy.data.objects):
+        token = uuid.uuid4().hex[:12]  # a duplicate shares its original's thumbnails until either one changes
+        obj[_TOKEN] = token
+        if rec is not None:
+            _records[token] = rec
+    if rec is not None and rec.get("params") == params:  # back to what was generated
+        layers = rec["layers"]
+        _live.pop(token, None)
+    else:
+        snapshots = []
+        cell = max(s.cell, max(bounds[2:]) / LIVE_CELLS)
+        stack.evaluate(obj, record=snapshots, cell=cell, allow_tiles=False)
+        layers = _layer_dict(snapshots)
+        _live[token] = params
+    _thumbnails(token, {"layers": layers})
+    keep = {_thumb_name(token, i, what) for i, snap in layers.items()
+            for what, key in (("output", "delta"), ("result", "after"), ("mask", "mask")) if snap[key] is not None}
+    for img in [i for i in bpy.data.images if i.name.startswith(f".RB {token} ") and i.name not in keep]:
+        bpy.data.images.remove(img)  # disabled or removed layers, masks turned off
+    return True
+
+
+def schedule_live(obj):
+    """Refresh obj's thumbnails soon, from a timer (property updates can't safely edit bpy.data)."""
+    if bpy.app.background:
+        return  # no event loop: scripts call refresh_live themselves
+    _pending.add(obj.name)
+    if not _state["live_timer"]:
+        _state["live_timer"] = True
+        # not restarted by further edits, so thumbnails follow a slider drag; slow stacks refresh less often
+        bpy.app.timers.register(_live_tick, first_interval=min(1.0, max(0.05, 2 * _state["live_cost"])))
+
+
+def _live_tick():
+    import time
+    _state["live_timer"] = False
+    names = list(_pending)
+    _pending.clear()
+    t0, changed = time.perf_counter(), False
+    for name in names:
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            continue
+        try:
+            changed |= refresh_live(obj)
+        except Exception as e:  # never let a thumbnail break editing
+            print("ResoBuild: live thumbnails failed:", e)
+    if changed:
+        _state["live_cost"] = time.perf_counter() - t0
+        _redraw_all()
+    return None
+
+
+@bpy.app.handlers.persistent
+def _on_undo(*_args):
+    """Undo and redo change layer settings without calling their update functions."""
+    obj = getattr(bpy.context, "active_object", None)
+    if obj is not None and obj.reso_stack.layers:
+        schedule_live(obj)
 
 
 @bpy.app.handlers.persistent
 def _on_load(*_args):
     _records.clear()
+    _live.clear()
+    _pending.clear()
     mark_dirty()
     try:
         restore_thumbnails()
     except Exception as e:
         print("ResoBuild: thumbnails failed:", e)
+    for obj in bpy.data.objects:  # layers edited but not generated before saving
+        if obj.get(_PROP) is not None:
+            schedule_live(obj)
 
 
 def icon_id(obj, index, what):
     img = thumb_image(obj, index, what)
     if img is None:
         # saved snapshots but no images yet (e.g. appended object): build them outside the draw callback
-        if obj.get(_PROP) is not None and not _state["thumb_timer"] and not bpy.app.background:
+        if obj.get(_PROP) is not None and _token(obj) not in _live and not _state["thumb_timer"] and not bpy.app.background:
             _state["thumb_timer"] = True
             bpy.app.timers.register(_thumb_timer, first_interval=0.0)
         return 0
@@ -649,13 +746,13 @@ def draw_panel(layout, context):
 
 def draw_layer_thumbs(layout, obj, index):
     """Thumbnails for one terrain layer: its output, its mask (if any) and the terrain after it."""
-    rec = record(obj)
-    if not rec or index not in rec["layers"]:
+    icons = [(icon_id(obj, index, what), label)
+             for what, label in (("output", "Output"), ("mask", "Mask"), ("result", "Result"))]
+    if not any(icon for icon, _ in icons):
         layout.label(text="Generate to see this layer's previews", icon="INFO")
         return
     row = layout.row()
-    for what, label in (("output", "Output"), ("mask", "Mask"), ("result", "Result")):
-        icon = icon_id(obj, index, what)
+    for icon, label in icons:
         if not icon:
             continue
         col = row.column(align=True)
@@ -672,6 +769,9 @@ def register():
     bpy.types.Scene.reso_viz = PointerProperty(type=VizSettings)
     if _on_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _on_undo not in handlers:
+            handlers.append(_on_undo)
     if not bpy.app.background:
         register_draw()
 
@@ -680,6 +780,13 @@ def unregister():
     unregister_draw()
     if _on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load)
+    for handlers in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _on_undo in handlers:
+            handlers.remove(_on_undo)
+    for timer, flag in ((_live_tick, "live_timer"), (_thumb_timer, "thumb_timer")):
+        if bpy.app.timers.is_registered(timer):
+            bpy.app.timers.unregister(timer)
+        _state[flag] = False
     del bpy.types.Scene.reso_viz
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
