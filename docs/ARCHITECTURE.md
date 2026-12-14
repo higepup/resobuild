@@ -96,6 +96,13 @@ excluded from the view layer.
 **`pan`**: scrolling textures: the material settings, their panel and the driven preview nodes. See
 [Scrolling textures](#scrolling-textures).
 
+**`lightbake`**: baked lighting: lightmap UVs, the Cycles bake, its settings and panel. See
+[Baked lighting](#baked-lighting).
+
+**`lightlayout`**: lightmap UVs in the textures' own layout (pure numpy).
+
+**`lamps`**: Blender lamps as Resonite lights. See [Lamps](#lamps).
+
 **`viz`**: visualisation. Per-layer snapshots from each Generate, thumbnails, and the GPU terrain overlay with a
 colour-bar legend. See [Visualisation](#visualisation).
 
@@ -129,13 +136,14 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 |---|---|---|
 | `rb:root` | `ResoBuild: <collection>` at the world root | |
 | `rb:assets`, `rb:textures`, `rb:materials`, `rb:meshes` | `Assets` and its three folders | |
-| `rb:tex:<file hash>:<P\|B>[C]` | one per texture (P = Point, B = Bilinear, C = clamped edges: blend colour maps) | `StaticTexture2D` |
-| `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`) | `PBS_Metallic`, `UnlitMaterial` or `PBS_ColorSplatMetallic` |
+| `rb:tex:<file hash>:<P\|B>[C][Z]` | one per texture (P = Point, B = Bilinear, C = clamped edges: blend colour maps and small baked maps; Z = point filtered but compressed: large baked maps) | `StaticTexture2D` |
+| `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`) | `PBS_Metallic`, `UnlitMaterial`, `PBS_ColorSplatMetallic` or, for a material with baked light (uid `<material uid>l<hash>`), `PBS_MultiUV_Metallic` |
 | `rb:pan:<settings hash>` | `Scroll`, child of a material whose texture scrolls | `Panner2D` |
 | `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
 | `rb:obj:<object uid>:<config hash>` | one per Blender object, nested by parenting | `MeshRenderer` (`SkinnedMeshRenderer` with blendshapes), `MeshCollider` or `BoxCollider` |
 | `rb:chunk:<i_j>:<hash>` | child of a chunked object, one per chunk | `MeshRenderer`, `MeshCollider`, `LODGroup` |
 | `rb:lod:<n>` | child of a chunk, LOD level 1 or 2 | `MeshRenderer` |
+| `rb:light:<settings hash>` | `Light`, child of a lamp's slot | `Light` |
 | `rb:inst:<n>:<hash>` | child of a scatter object in Instances mode | `MeshRenderer`, collider |
 
 - **Object and material uids** are 12 hex characters stored on the Blender data block (`reso_uid`, saved in the
@@ -186,6 +194,65 @@ a `Panner2D` whose `_target` is the material's `TextureOffset`. The settings are
   Resonite's phase follows the world's time, so the two match in motion, not in position at a given moment.
 - It needs an image, and doesn't apply to blended layers: `PBS_ColorSplatMetallic` has one `TextureOffset` for all
   its layers. Sync reports such materials.
+
+### Baked lighting
+
+**Bake Lighting** lights surfaces without light sources in Resonite. PBS shaders there have no lightmap slot, and their
+emission is added without being multiplied by the albedo, so the bake stores texture colour x baked light and sync
+sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 1. Baked ambient occlusion goes in
+`OcclusionMap` on the same channel. Albedo stays on channel 0 and the surface still reacts to real lights.
+
+- **Lightmap UVs** are a UV map called `RB Lightmap` (`convert.LIGHTMAP_UV`), shared by all objects baked together and
+  packed at one texel density. They are made on temporary meshes in world space; only the UV map is written back.
+  Objects sharing a mesh get their own copies. Meshes with all 8 UV maps taken reuse an empty one (every corner on one
+  point), or give an error. `rb_light_set` on an object records the set and its face and corner counts; Bake Lighting
+  makes new UVs when the selection or the topology no longer fits, and otherwise keeps them (hand edits too).
+  New UVs drop the old bake.
+- **Layouts.** *Packed* is a fresh unwrap. *Same as Texture* (`lightlayout`) keeps the texture UVs' layout, so every
+  light pixel covers exactly one texture pixel. Faces that share texture space (stacked, mirrored, tiled) go on further
+  copies of the layout ("pages"), because each needs its own light. Each texture's first page is placed whole, the rest
+  cut to what they use or as single islands, whichever needs the smaller map. If that doesn't fit, every page is cut,
+  then every island is placed by itself, always on whole pixels; only then does the resolution drop, by halves. Faces without UV area (palette colours) are refused.
+- **One Map per Material** (`MATERIAL` in code) lays out and bakes every material separately, so its map starts with
+  the texture's own layout. `Object.reso_lightmaps` then holds the maps by material, and `reso_lightmap` the first one.
+  All maps of a bake share the ID, peak and Strength. `rb_light_slots` records the materials and which faces have them;
+  a change there needs new UVs. A material added later shows no baked light until the next bake. It takes more video
+  memory than one shared map (a 15-material house: about 170 MB against 45 MB).
+- **The bake** runs on temporary copies: diffuse direct + indirect light without colour, at half resolution for Packed
+  and at up to 4x the map's (at most 2048² in all, or the maps' own size) for Same as Texture, averaged per pixel and
+  island; denoised by a compositor render in a temporary scene; the texture colour, as sync sends it, at full resolution; and the
+  materials' own emission if any glows. Objects hidden in the viewport or in render and `*_col` objects cast no shadows.
+  Sun lamps and the World are left out unless **Include Sun and Sky** is on, because the Resonite world has its own.
+  `convert.measuring_shapes` keeps change tracking and auto-sync from seeing the temporary changes.
+- **Storage.** The maps are PNGs packed in the .blend, on `Object.reso_lightmap` and `reso_lightmap_ao`. The light map
+  is divided by its peak (at most 1, white on screen; a higher one makes dark areas of an 8-bit map grainy), and `EmissiveColor` (linear) is peak x **Strength**, so
+  Strength changes need no new bake. A re-bake of the same objects keeps `rb_light_uid`, so materials update in place. Maps painted on by hand are
+  sent as painted; a new bake replaces them.
+- **Sync** makes one `lightbake.BakedMaterial` per material and bake. They are updated before the reuse check, so
+  edits to the original material reach them even when no object is rebuilt. The texture colour inside the light map only
+  follows with a new bake.
+- The baked maps are filtered like the material's own texture (Closest -> Point); a material without a texture
+  follows the first textured one on its object. Maps up to 1024 go uncompressed with DirectLoad, larger ones compressed.
+- Unlit, transparent and scrolling materials keep their normal component (`PBS_MultiUV_Metallic` has no transparent
+  mode). Terrain, scatter, water and instanced scatter sources show no baked light.
+
+### Lamps
+
+A lamp's `reso_light_mode` is *Baked Only* (default), *Live* or *Avatars and Props*. The last two create a Resonite
+`Light` on a tagged child slot, turned because Blender lamps shine along -Z and Resonite's along +Z.
+
+- **Live:** the bake is done in two passes: everything else with direct and bounce light, then the live lamps alone
+  with bounce light only, so their direct light isn't counted twice. The map stores their names (`rb_light_live`), and
+  the panel says when they changed.
+- **Avatars and Props:** Resonite's `Light` has no culling mask, so the lamp can't skip the house. Instead
+  `lightbake.mark_baked_only` gives faces turned towards such a lamp their own submesh with `PBS_MultiUV_Specular`, black
+  albedo and specular, and only the baked emission. Those faces also ignore the sun, ambient light and other lights. It
+  works per face because houses often use one material inside and outside; the outside faces away and keeps reacting.
+  Walls don't count as blocking (lights without shadows shine through them), nor do range and cone within an object, so
+  a flat wall never changes halfway. A material's **Real Lights** setting overrules it.
+- **Brightness:** Blender falls off with 1/d², Unity with 1 / (1 + 25 d²/range²), so the two are matched 2 m from the
+  lamp. Unity's intensity is a gamma value here (`m_LightsUseLinearIntensity: 0` in Renderite), hence the power of
+  1/2.2. The automatic range ends where a white surface gets 0.02. Area lamps become 150° spots.
 
 ### Content addressing and garbage collection
 
@@ -603,6 +670,10 @@ None known.
   texture and colour only (unlit, cutout or transparent flags don't apply to blended top faces). The viewport
   preview blends every layer and uses an assumed height-blend formula, so it is close to, not identical with,
   Resonite.
+- **Avatar lamps also light unbaked things.** Terrain, scatter and objects without baked light get a lamp's live light
+  too, through walls unless **Shadows** is on.
+- **Baked light is static.** It doesn't fall on avatars or other objects, and moving a lamp or a wall needs a new bake.
+  Geometry copied by a modifier (Mirror, Array) shares one piece of the lightmap. Blender is blocked while baking.
 - **Scatter in Instances mode isn't chunked or LOD'd**, and instances are matched by index, so a reseed updates
   many slots.
 - **Water is a flat plane.** Rivers are carved channels in the terrain; there's no river water surface.

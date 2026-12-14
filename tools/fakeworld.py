@@ -17,6 +17,11 @@ MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "WrapModeU", "Wrap
            # PBS_ColorSplatMetallic (blended surface layers)
            "ColorMap", "ColorMapScale", "ColorMapOffset", "PackedHeightMap", "HeightTransitionRange",
            "TextureScale", "TextureOffset",
+           # PBS_MultiUV_Metallic (baked light)
+           "AlbedoUV", "EmissiveColor", "EmissiveMap", "EmissionMapUV", "OcclusionMap", "OcclusionMapUV", "AlphaHandling",
+           "AlphaClip", "SpecularColor",
+           # Light
+           "LightType", "Intensity", "Color", "Range", "SpotAngle", "ShadowType",
            # Panner2D (scrolling textures)
            "_target", "_speed", "_repeat", "_preOffset", "_offset", "PingPong"} | {f"{m}{k}" for m in ("AlbedoColor", "AlbedoTexture", "Metallic",
                                                                   "Smoothness") for k in range(4)}
