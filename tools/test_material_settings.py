@@ -10,7 +10,7 @@ import bpy
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import resobuild  # noqa: E402
-from resobuild import splat  # noqa: E402
+from resobuild import lightbake, splat  # noqa: E402
 
 failures = []
 
@@ -95,6 +95,9 @@ for key in ("reso_unlit", "reso_cutout", "reso_alpha"):
     setting(setting=key, value=False)
     check("  off for all", not any(getattr(m, key) for m in everything))
 
+check("several materials are folded away, the row for all stays", rows(drawn()) == [] and len(panel()) == 4
+      and any(k == "reso_show_materials" for _, k in drawn().props))
+bpy.context.scene.reso_show_materials = True
 check("every material has its own toggles, the active object's first in slot order",
       rows(drawn()) == everything and all((m, k) in drawn().props for m in everything
                                           for k in ("reso_cutout", "reso_alpha", "reso_pan")))
@@ -124,6 +127,7 @@ check("copying gives all of them one material's values", all(
 setting(setting="reso_pan", value=False)
 check("Scroll off", not any(m.reso_pan or m.node_tree.nodes.get("ResoBuild Pan") for m in everything))
 
+bpy.context.scene.reso_show_materials = False
 select(c, c)
 check("a single material shows only its own toggles", panel() == {} and rows(drawn()) == mc)
 bpy.ops.resobuild.add_terrain(size=32, preset="NONE")
@@ -133,6 +137,15 @@ splat.refresh_preview(t)
 setting(setting="reso_unlit", value=True)
 check("a blended terrain's layer materials, not its previews", all(m.reso_unlit for m in layers)
       and not any(s.material.reso_unlit for s in t.material_slots if s.material.get("rb_preview_of")))
+select(a, a)
+a.reso_lightmap = bpy.data.images.new("light", 4, 4)
+react = {}
+for is_open in (False, True):
+    bpy.context.scene.reso_show_react = is_open
+    lay = Layout()
+    lightbake.RESOBUILD_PT_light.draw(SimpleNamespace(layout=lay), bpy.context)
+    react[is_open] = [m for m, k in lay.props if k == "reso_light_react"]
+check("React to real lights folds too", react == {False: [], True: ma}, react)
 bpy.ops.object.empty_add()
 panel()
 check("the panel copes with an object without materials", True)
