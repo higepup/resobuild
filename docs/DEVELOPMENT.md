@@ -10,6 +10,7 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `convert.py`: Blender → Resonite data (axes, winding, UVs, mesh buffers, materials, textures, chunk split,
     LOD decimation).
   - `sync.py`: incremental sync, slot tags, garbage collection, change tracking.
+  - `reconnect.py`: finds what earlier syncs left in the world, and what was moved there.
   - `terrain.py`: the `ResoBuild Terrain` Geometry Nodes group, base grid and placeholder pixel tiles.
   - `heightfield.py`: pure-numpy terrain engine (noises, erosion, masks, splines, tiling). No Blender imports.
   - `stack.py`: terrain layer stack and presets; writes `rb_*` attributes onto the base grid.
@@ -86,6 +87,7 @@ They leave their scene in the world to look at.
 | `test_viz_persist.py` | no | no | Tiling settings in the stack panel, one chunk for unchunked objects, snapshots and thumbnails surviving a rename, save + reopen and a duplicate. |
 | `test_scatter_source.py` | no | no | Add Scatter Layer never picks a source holding the terrain or the layer (falls back to `RB Assets`, warns otherwise); the Collection picker refuses such collections. |
 | `test_sync_bugs.py` | no | no | Sync against an in-memory fake world: an edit in collection B survives a sync of A, a failed sync keeps edits, the default material survives reuse, a scene sync skips excluded and render-disabled collections while their scatter instances still work. |
+| `test_reconnect.py` | no | no | Connecting to a world synced before, against the fake world: a build renamed or parented elsewhere, a renamed collection, slots taken out of the build, copies, a file closed without saving, a uid lost to an undo; moves in Resonite come to Blender, also under parents, and Blender wins when both moved. |
 | `test_shapes_visibility.py` | no | no | Against the fake world: shape keys become blendshapes on a `SkinnedMeshRenderer` (basis with keys at 0, deltas through modifiers), value changes update only the weights, lost weights are repaired, chunked objects bake; slots follow the eye icon, the viewport toggle, hidden collections and render visibility, collision-only objects only render visibility. |
 | `test_surface_brushes.py` | no | no | Surface layer brushes against the fake world: paint and erase per layer, paint wins over rules, the later layer wins on overlap, paint on the base layer, path brushes, moving and deleting brushes, scatter following painted areas, sync skipping `RB Brushes`, the brush panel's way back to the terrain. |
 | `test_splat.py` | no | no | Blended surface layers against the fake world: the colour map lines up with the grid (sampled at each top face's own UVs it gives that face's layer; texel centres on cell centres), texels sum to 255, Width sets the fade distance, a chunk with 5 layers drops the least used without zero-weight texels, steep faces keep per-face submeshes and LODs the same split, the preview leaves the mesh's materials alone; sync makes `PBS_ColorSplatMetallic` materials with the right maps, mapping and transition, a resync and a full re-conversion send nothing, a layer edit sends only colour maps, Blend off goes back to per-face materials. Also: adding a terrain keeps other terrains' modifier inputs and a renamed terrain's surface group. |
@@ -119,6 +121,7 @@ blender -b --factory-startup --python tools/test_viz_persist.py [-- --blend PATH
 blender -b --factory-startup --python tools/test_scatter_source.py
 blender -b --factory-startup --python tools/test_scatter_spacing.py
 blender -b --factory-startup --python tools/test_sync_bugs.py
+blender -b --factory-startup --python tools/test_reconnect.py
 blender -b --factory-startup --python tools/test_shapes_visibility.py
 blender -b --factory-startup --python tools/test_surface_brushes.py
 blender -b --factory-startup --python tools/test_resize.py
