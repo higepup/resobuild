@@ -184,8 +184,8 @@ class DrySyncer(sync.Syncer):
         self.found[self._tex_tag_of(cid)].images.add(img.name)
         return cid
 
-    def texture_file(self, path, name, point, clamp=False, compress=False, fmt=None):
-        cid = super().texture_file(path, name, point, clamp, compress, fmt)
+    def texture_file(self, path, name, point, clamp=False, compress=False, fmt=None, exact=False):
+        cid = super().texture_file(path, name, point, clamp, compress, fmt, exact)
         tag = self._tex_tag_of(cid)
         if tag not in self.found:
             w, h, alpha = image_info(path)

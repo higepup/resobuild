@@ -379,6 +379,12 @@ check("one atlas material per kind", kinds == ["lit, Closest", "lit, Closest, tr
 world_atlas = [x for x in WORLD.comps.values() if " atlas " in WORLD.slots[x["slot"]]["name"]
                and x["type"].endswith(("PBS_Metallic", "UnlitMaterial"))]
 check("and in the world", len(world_atlas) == 4 and sum(x["type"].endswith("UnlitMaterial") for x in world_atlas) == 1)
+pages = [x for x in WORLD.comps.values() if x["type"].endswith("StaticTexture2D") and " atlas " in WORLD.slots[x["slot"]]["name"]]
+linear = [x for x in pages if x["members"]["FilterMode"]["value"] == "Bilinear"]
+check("converted atlas pages keep their exact size (no snapping to a power of two)", linear and all(
+    x["members"].get("PowerOfTwoAlignThreshold", {}).get("value") == 0 for x in linear)
+      and all("PowerOfTwoAlignThreshold" not in x["members"] for x in pages if x["members"]["DirectLoad"]["value"]),
+      [(WORLD.slots[x["slot"]]["name"], x["members"].get("PowerOfTwoAlignThreshold")) for x in pages])
 check("identical textures share a rect", plan.of[brick][1] == plan.of[brick2][1] and plan.of[glass][1] != plan.of[brick][1])
 for o in (a, b, c, e):
     k, x = texel_errors(o, slot_of(o))

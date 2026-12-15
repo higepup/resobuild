@@ -359,7 +359,9 @@ calls. Blender's meshes, UVs, materials and images are never changed: the atlas 
   atlases use half, but the start rounds up to 4, so their gutter is 4 too). The whole cell is filled by stretching
   the texture's edge pixels, so bilinear filtering and the first two mipmap levels never reach a neighbour. Cells go
   in tallest first, each as low and then as far left as it fits (skyline); a few page widths are tried and the
-  smallest area kept. A page is as small as its contents, in steps of 4 pixels (not a power of two). What doesn't fit
+  smallest area kept. A page is as small as its contents, in steps of 4 pixels (not a power of two); converted pages
+  are sent with `PowerOfTwoAlignThreshold` 0, as Resonite otherwise resizes a texture within 5% of a power of two
+  (tag letter `E`). What doesn't fit
   on one page of Page Size goes on another page: **pages, not downscaling**, so pixel art stays exact. Opaque pages get
   alpha 255 everywhere, so Resonite compresses Linear ones as BC1; Closest pages go uncompressed like any Closest
   texture.

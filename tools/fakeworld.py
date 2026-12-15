@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from resobuild import link as rlink, sync, worldview  # noqa: E402
 
 # ------------------------------------------------------------------------------------------ fake world
-MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "PreferredFormat", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
+MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "PreferredFormat", "PowerOfTwoAlignThreshold", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
            "AlbedoColor", "Smoothness", "Metallic", "AlbedoTexture", "AlphaCutoff", "Mesh", "Materials", "LODs",
            "Type", "CharacterCollider", "Size", "Offset", "BlendShapeWeights",
            # PBS_ColorSplatMetallic (blended surface layers)
