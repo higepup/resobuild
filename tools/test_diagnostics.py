@@ -228,7 +228,8 @@ check("light maps: BC7, 1 byte per pixel", maps["Baked light"].format == "BC7"
 check("occlusion: half the size, BC1", maps["Baked occlusion"].format == "BC1"
       and maps["Baked occlusion"].vram == int(512 * 512 * 0.5 * 4 / 3), maps["Baked occlusion"])
 check("the estimate for a baked map is what the report says", optimize._map_vram(1024) == maps["Baked light"].vram
-      and optimize._map_vram(512, True) == maps["Baked occlusion"].vram and optimize._map_vram(256) == int(256 * 256 * 16 / 3))
+      and optimize._map_vram(512, True) == maps["Baked occlusion"].vram and optimize._map_vram(256) == int(256 * 256 * 16 / 3)
+      and optimize._map_vram(2048) == int(2048 * 2048 * 0.5 * 4 / 3))
 check("compressed maps: one shared map saves nothing", "SHARE" not in offers(), offers())
 sync.RAW_MAPS = 1024  # as maps up to 1024 were sent before: uncompressed
 bpy.ops.resobuild.analyze()
