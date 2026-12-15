@@ -21,6 +21,9 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `lightgroups.py`: light groups (what is baked together), their settings, operators and panel.
   - `vertexlight.py`: baked light in the meshes' vertex colours (the Vertex Colours layout).
   - `lightlayout.py`: lightmap UVs in the textures' layout. No Blender imports.
+  - `atlas.py`: texture atlas groups, their settings, operators and panel, and their plan at sync (UVs moved into the
+    atlas, merged meshes).
+  - `atlaspack.py`: atlas packing and pixels. No Blender imports.
   - `lamps.py`: lamps as Resonite lights.
   - `diagnostics.py`: texture, mesh and light statistics from a dry run of the sync.
   - `optimize.py`: suggestions from those statistics, with the buttons that apply them.
@@ -87,6 +90,7 @@ They leave their scene in the world to look at.
 | `test_lightbake.py` | no | no | Baked lighting: lightmap UVs without overlaps and at the density reported, 8 UV maps, a small CPU bake (brightness, colour, what is left out, nothing left behind), occlusion at half the map's size, and against the fake world the materials, second UV channel, Strength, re-bakes, chunks, switching it off, the texture members and tags (small maps uncompressed with DirectLoad, larger light maps BC7 and occlusion compressed with DirectLoad off, a world from before getting the maps again) and a converted map that doesn't load being imported again as other bytes, after a wait and at most twice. About 100 s. |
 | `test_lightgroups.py` | no | no | Light groups: adding, moving and taking out objects, renames and duplicates, settings per group, baking one or all without a selection, what asks for a new bake, objects taken out keeping their light with their own materials, the panel, files from before groups. |
 | `test_vertexlight.py` | no | no | Baked vertex light: a small CPU bake (a lit corner brighter than a shadowed one, brightness, no colour, what is left out, the user's colour attributes kept, nothing left behind), and against the fake world the colours in the meshes (light on lit faces, the user's colours on unlit ones), the materials' members, Strength without a bake, re-bakes in place, Live and Avatars and Props lamps, switching to a light map and back, the warning about big faces, diagnostics. |
+| `test_atlas.py` | no | no | Texture atlases against the fake world: the packer (no overlaps, positions on multiples of 4, gutters of edge pixels, the same result twice, further pages when full, too large left out), tints in linear light; groups (terrain can't join, Merge Meshes on by default), one merged slot with a submesh per material, one atlas material per kind, identical textures sharing a rect, every sampled texel of the sent meshes the original one (Closest, Linear, swatches, alpha, merged), a repeating material left out with its reason in the panel, fully atlased materials not sent, no-op resync sending nothing, a texture edit sending only its page, taking an object out and back, Merge off and on, diagnostics counting like the world, Packed, One Map per Material and Vertex Colours bakes on atlased objects, merging only one bake, deleting the group. About 50 s. |
 | `test_lamps.py` | no | no | Against the fake world: the texture layout (pixels line up, stacked, tiled and mirrored faces, too little space, one map per material), lamps as lights (type, direction, brightness, edits), Live and Avatars and Props with small bakes, occlusion at half the light map's size in both texture layouts. |
 | `test_diagnostics.py` | no | no | Diagnostics: texture sizes and formats as Resonite allocates them (BC1 for opaque pixels with an alpha channel, written by the add-on or on disk; BC3; BC7 light maps; BC1 half-size occlusion; uncompressed), the baked-map estimate of the suggestions, totals for all or selected objects, every suggestion and its button, the panel, and the same counts of meshes, textures, draw calls and colliders as a sync to the fake world; a vertex-lit object counts no light textures. |
 | `test_material_settings.py` | no | no | The Unlit / Cutout / Transparent / Scroll buttons set every material of the selected objects (a blended terrain's layer materials, not its previews), Scroll only where there is an image, each keeping its own values unless one's are copied to all; the panel lists every material with its own toggles. |
@@ -123,6 +127,7 @@ blender -b --factory-startup --python tools/test_pixel_setup.py
 blender -b --factory-startup --python tools/test_pan.py
 blender -b --factory-startup --python tools/test_lightbake.py
 blender -b --factory-startup --python tools/test_lightgroups.py
+blender -b --factory-startup --python tools/test_atlas.py
 blender -b --factory-startup --python tools/test_lamps.py
 blender -b --factory-startup --python tools/test_vertexlight.py
 blender -b --factory-startup --python tools/test_diagnostics.py
