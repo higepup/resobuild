@@ -351,6 +351,15 @@ check("the merged mesh shows every texel where it was", n > 100 and bad == 0, (n
 check("in the root's space", WORLD.slots[ms["id"]]["parent"] == tagged("rb:root")[0]["id"]
       and WORLD.slots[ms["id"]].get("position") in (None, {"x": 0, "y": 0, "z": 0}))
 
+run()
+before = writes()
+stats, _ = run()
+check("a merged group without changes sends nothing", writes() == before and stats.get("reused", 0) >= 2, stats)
+a.location.z += 1
+stats, _ = run()
+check("moving a member sends the merged mesh again", stats.get("meshes imported") == 1 and stats.get("rebuilt") == 1,
+      stats)
+a.location.z -= 1
 st = atlas._status[g.uid]
 check("the status says what is atlased", st["atlased"] == 7 and len(st["pages"]) == 4 and st["merged"] == 5, st)
 check("and what is left out and why", st["left"] == [("Tiled", "its texture repeats on T")], st["left"])
