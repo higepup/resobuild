@@ -5,6 +5,9 @@ Importing it replaces sync's Link with FakeLink; the world is the module's WORLD
 
 Texture imports get a URL from the file's content, like Resonite's local asset store. A converted texture (DirectLoad
 off) whose file content is in WORLD.failing doesn't load: its Texture2DAssetMetadata shows no ActualLoadedVariant.
+
+Things placed by hand (for the Resonite World collection) are added with WORLD.add_foreign. A slot in WORLD.driven
+keeps its place whatever is written to it, like a slot driven by ProtoFlux. WORLD.writes lists every write operation.
 """
 import hashlib
 import itertools
@@ -12,7 +15,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from resobuild import link as rlink, sync  # noqa: E402
+from resobuild import link as rlink, sync, worldview  # noqa: E402
 
 # ------------------------------------------------------------------------------------------ fake world
 MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "PreferredFormat", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
@@ -43,6 +46,27 @@ class FakeWorld:
         self.imports = []  # every import message (header only), in order
         self.payloads = []  # and its binary payload (None without one)
         self.failing = set()  # file contents (sha256, 16 hex characters) Resonite fails to convert
+        self.driven = set()  # slots whose place doesn't change when written
+        self.writes = []  # (operation type, slot or component id) of every write, in order
+
+    def add_foreign(self, name, parent="Root", components=(), position=(0, 0, 0), rotation=(0, 0, 0, 1),
+                    scale=(1, 1, 1), active=True, persistent=True, tag=None):
+        """A slot made by hand in Resonite, with components [(type, members)]; returns its id."""
+        sid = f"Reso_{next(self.ids):X}"
+        self.slots[sid] = {"id": sid, "parent": parent, "name": name, "tag": tag, "isActive": active,
+                           "isPersistent": persistent, "children": [], "components": [],
+                           "position": dict(zip("xyz", position)), "rotation": dict(zip("xyzw", rotation)),
+                           "scale": dict(zip("xyz", scale))}
+        self.slots[parent]["children"].append(sid)
+        for type_name, members in components:
+            self.add_foreign_component(sid, type_name, members)
+        return sid
+
+    def add_foreign_component(self, sid, type_name, members=None):
+        cid = f"Reso_{next(self.ids):X}"
+        self.comps[cid] = {"type": rlink.full_type(type_name), "members": dict(members or {}), "slot": sid}
+        self.slots[sid]["components"].append(cid)
+        return cid
 
     def loaded_variant(self, meta):
         """ActualLoadedVariant of a Texture2DAssetMetadata: what its texture loaded, None when it didn't."""
@@ -59,7 +83,8 @@ class FakeWorld:
     def node(self, sid, depth, comps):
         s = self.slots[sid]
         out = {"id": sid, "name": {"value": s["name"]}, "tag": {"value": s["tag"]},
-               "isActive": {"value": s["isActive"]}}
+               "isActive": {"value": s["isActive"]}, "isPersistent": {"value": s.get("isPersistent", True)},
+               "parent": {"targetId": s["parent"]}}
         for k in ("position", "rotation", "scale"):
             if k in s:
                 out[k] = {"value": s[k]}
@@ -84,6 +109,10 @@ class FakeWorld:
 
     def op(self, op):
         t = op["$type"]
+        if t in ("addSlot", "updateSlot", "removeSlot", "addComponent", "updateComponent", "removeComponent"):
+            d = op.get("data") or {}
+            target = d.get("id") or op.get("slotId") or op.get("componentId") or op.get("containerSlotId")
+            self.writes.append((t, target))
         if t == "getSlot":
             if op["slotId"] not in self.slots:
                 return {"success": False, "errorInfo": "no slot"}
@@ -105,6 +134,8 @@ class FakeWorld:
             if s is None:
                 return {"success": False, "errorInfo": "no slot"}
             for k, v in d.items():
+                if k in ("position", "rotation", "scale") and s["id"] in self.driven:
+                    continue
                 if k == "parent":
                     self.slots[s["parent"]]["children"].remove(s["id"])
                     s["parent"] = v["targetId"]
@@ -139,7 +170,9 @@ class FakeWorld:
             self.slots[c["slot"]]["components"].remove(op["componentId"])
             return {"success": True}
         if t == "getComponent":
-            c = self.comps[op["componentId"]]
+            c = self.comps.get(op["componentId"])
+            if c is None:
+                return {"success": False, "errorInfo": "no component"}
             return {"success": True, "data": {"id": op["componentId"], "componentType": c["type"],
                                               "members": c["members"]}}
         raise AssertionError(f"fake world: unexpected op {t}")
@@ -185,4 +218,5 @@ class FakeLink(rlink.Link):
 
 
 sync.Link = FakeLink
+worldview.Link = FakeLink
 URL = "ws://fake"
