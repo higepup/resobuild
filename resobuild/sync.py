@@ -589,7 +589,8 @@ class Syncer:
             lid = self.q.add_slot(sid, "Light", rotation=(r, 0.0, 0.0, r), tag=tag)
             self.add(lid, "Light", {
                 "LightType": enum(spec["type"], "LightType"), "Intensity": f(spec["intensity"]),
-                "Color": colorx(*spec["colour"]), "Range": f(spec["range"]), "SpotAngle": f(spec["angle"]),
+                # Resonite multiplies the range by the slot's scale; the lamp's range is meant in metres
+                "Color": colorx(*spec["colour"]), "Range": f(spec["range"] / spec["scale"]), "SpotAngle": f(spec["angle"]),
                 "ShadowType": enum("Soft" if spec["shadows"] else "None", "ShadowType")})
         self.stats["lights changed"] += 1
         return True
