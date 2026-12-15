@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import bpy
 
-from . import convert, lightbake, lightgroups
+from . import convert, lightbake, lightgroups, sync
 from .diagnostics import MIPMAPS, size_text
 
 SHARP_ENOUGH = 1200   # pixels per metre: about what a headset can show from 1 m away
@@ -69,13 +69,15 @@ def suggestions(report, names=None) -> list[Suggestion]:
     for uid, some in groups.items():
         # everything that shares the bake, selected or not: its maps go together
         group = [o for o in data if lightbake.images(o) and o.reso_lightmap["rb_light_uid"] == uid]
-        maps = {m["rb_light_hash"]: m.size[0] for o in group for i in o.reso_lightmaps for m in (i.light, i.ao) if m}
-        now = sum(map(_map_vram, maps.values()))  # identical maps are sent once
+        maps = {m["rb_light_hash"]: (m.size[0], m == i.ao) for o in group for i in o.reso_lightmaps
+                for m in (i.light, i.ao) if m}
+        now = sum(_map_vram(*m) for m in maps.values())  # identical maps are sent once
         pixels = sum(i.size[0] ** 2 for i in {i.light for o in group for i in o.reso_lightmaps if i.light})
         one = min(2 ** math.ceil(math.log2(math.sqrt(pixels * 0.6))), 4096)
         # a shared map is sent once per filter its materials use
         filters = {lightbake.point_filter(i.material, o) for o in group for i in o.reso_lightmaps}
-        saves = now - _map_vram(one) * len(filters) * (2 if any(i.ao for o in group for i in o.reso_lightmaps) else 1)
+        ao = any(i.ao for o in group for i in o.reso_lightmaps)
+        saves = now - len(filters) * (_map_vram(one) + (_map_vram(lightbake.occlusion_size(one), True) if ao else 0))
         label = repr(group[0].name) + (f" and {len(group) - 1} more" if len(group) > 1 else "")
         if saves > 5e6:
             out.append(Suggestion("SHARE", f"Bake {label} into one shared light map instead of {len(maps)} maps",
@@ -125,9 +127,10 @@ def suggestions(report, names=None) -> list[Suggestion]:
     return out
 
 
-def _map_vram(size: int) -> int:
-    """A baked map: uncompressed up to 1024, else compressed with alpha (see Syncer._baked_members)."""
-    return int(size * size * (4 if size <= 1024 else 1) * MIPMAPS)
+def _map_vram(size: int, occlusion: bool = False) -> int:
+    """A baked map as sync sends it (see Syncer._baked_members): uncompressed up to sync.RAW_MAPS, else light as BC7
+    (1 byte per pixel) and occlusion as BC1 (opaque: half a byte)."""
+    return int(size * size * (4 if size <= sync.RAW_MAPS else 0.5 if occlusion else 1) * MIPMAPS)
 
 
 BUTTONS = {"LINEAR": "Set to Linear", "SHRINK": "Shrink", "SHARE": "Bake Shared", "ONE_FILTER": "Use Linear", "NO_AO": "Remove", "DECIMATE": "Decimate",
