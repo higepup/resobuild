@@ -116,6 +116,9 @@ colour-bar legend. See [Visualisation](#visualisation).
 
 **`optimize`**: suggestions from a diagnostics report, and their buttons.
 
+**`worldview`**: the Resonite World collection, things placed in the world by hand shown in Blender, and Send Moves.
+See [The Resonite World collection](#the-resonite-world-collection).
+
 **`__init__`**: add-on registration, scene/object/material properties, the Sync / Rebuild all / Pixel-sharp
 textures / Set on all materials / Add Terrain operators, the sidebar panel, and the depsgraph handler that feeds change tracking,
 the overlay and auto-sync.
@@ -488,6 +491,95 @@ Things that **do** go: deleting an object in Blender deletes its slot with every
 children included. A chunk that no longer exists is removed with its children, and a rebuilt chunk replaces its
 LOD slots.
 
+The one write outside ResoBuild's roots is **Send Moves**: the position, rotation and scale of world items the user
+unlocked in the Resonite World collection. See below.
+
+## The Resonite World collection
+
+**Fetch World** (`worldview.fetch`) shows what was placed in the world by hand, so it can be seen while building and
+moved from Blender. It reads the world root's children and keeps one stand-in object per item in the collection
+`Resonite World` (marked with the ID property `rb_world`, like each stand-in and its lamps).
+
+**What counts as an item.** A direct child of the world root. `worldview.skip_reason` leaves out, each from what a live
+world holds at its root:
+
+| Rule | Why |
+|---|---|
+| tag `rb:root`, or a name starting `ResoBuild:` | sync's builds |
+| a `UserRoot` component, or a name starting `User ` | users: avatar, dash and tools |
+| `Assets`, `Roles`, `__TEMP`, `Undo Manager`, an `UndoManager` component | the world's own system slots |
+| not persistent (unless **Temporary** is on) | temporary things, not saved with the world |
+| inactive (unless **Inactive** is on) | switched off, not seen in the world |
+| tag `Developer`, a `SceneInspector` or `WorkerInspector` | inspectors of the developer tool |
+| a `Canvas` or `RectTransform` on the slot | UI panels and pieces dropped at the root |
+| a ProtoFlux node component (`[ProtoFluxBindings]...`) on the slot | loose ProtoFlux nodes |
+| no enabled renderer and no light in its first 4 levels | nothing to show (empty holders, particle-only effects) |
+
+Plain containers one level down (an item that is only a folder of items) aren't looked into: the folder is the item.
+
+**Stand-ins.** One object per item, at the item's place (`convert.from_reso_matrix`, as sync converts; a root child's
+place is its world place). The item and its active slots are read 4 levels deep (`worldview.DEPTH`), with components;
+meshes, materials and textures they point at elsewhere (in `Assets`) are read in two more batches.
+
+- **Shapes.** A `MeshRenderer` or `SkinnedMeshRenderer` whose mesh is procedural becomes that shape in the stand-in's
+  mesh, at the renderer slot's place in the item: `BoxMesh`, `SphereMesh` and `IcoSphereMesh`, `CylinderMesh` and
+  `ConeMesh` (centred, along Y), `CapsuleMesh` (an ellipsoid), `QuadMesh`, `GridMesh` and `RingMesh` (a flat quad in
+  their XY plane with their `Rotation`, facing -Z like Resonite's, UVs (0, 0) bottom left), `TorusMesh` (a box around
+  it). Sizes and placement are from the decompiled generators. The first material's `TintColor` / `AlbedoColor`
+  colours it.
+- **Images.** A shape whose first material has a `StaticTexture2D` (`Texture`, `AlbedoTexture`, ...) is textured with
+  the picture when it is found on disk (`worldview.Images`): `local://<machine>/<file>` is `<data>/Assets/<file>`;
+  `resdb:///<sha256>.<ext>` names the file by its content, and Resonite keeps downloads under other names (GUIDs in
+  its cache, local names in `Assets`) with the index in its own database, so files with that extension are hashed. The
+  hashes are kept by path, size and time in `resobuild_resonite_images.json` in the temp folder; the first fetch that
+  needs them takes time (about 1 s for 320 MB of cached WebP, a minute for 2.8 GB of `Assets`). The folders are add-on
+  preferences, empty for the default ones (`%USERPROFILE%/AppData/LocalLow/Yellow Dog Man Studios/Resonite` and
+  `%TEMP%/Yellow Dog Man Studios/Resonite/Cache`). A picture that isn't found leaves a plain plane with the quad's
+  size, so the aspect is right. Resonite's converted variants (its own compressed formats) aren't read.
+- **Lights.** A `Light` becomes a lamp under the stand-in (type, colour, range times the slot's world scale, spot angle,
+  shadows, and a power that `lamps.live_light` turns back into the same intensity), turned like sync's lamps. It is
+  in *Live* mode so the viewport shows its range. Lights of particle systems (on slots with PhotonDust components or
+  tagged `AUTO_INJECTED`) are templates and left out.
+- **Anything else that renders** (imported meshes, text) gets a wire box around its primitive colliders (box, sphere,
+  capsule, cylinder, cone), or a small cube empty when it has none. ResoniteLink can't download assets, so imported
+  meshes (`.meshx`) aren't shown; reading them from the cache is a later step.
+- Each stand-in stores (`Object.reso_world`) the slot id and name, its path, the place last read (Resonite position,
+  rotation, scale), a fingerprint (its own component types) and its settings. A fetch rebuilds the look each time.
+
+**Matching.** Slot ids change between Resonite sessions. A fetch pairs each item with a stand-in by slot id when the
+name is the same too, then by name and fingerprint: the nearest one within 1 m (`NEAR`), or any distance when there is
+one of each. Nothing is ever written into world items to find them again.
+
+**Ownership is unknown.** ResoniteLink gives `Reso_` ids instead of RefIDs and items carry no creator field, so who
+spawned an item can't be told. Moves are opt-in: every stand-in starts locked (Blender's transform locks), and **Allow
+Moves** unlocks one.
+
+**Fetching again.**
+
+- An item that moved in Resonite moves its stand-in. Locked stand-ins always go back to Resonite's place.
+- An unlocked stand-in moved in Blender and not sent keeps its place, unless the item also moved in Resonite: then
+  Resonite wins and the report names the conflict.
+- An item no longer at the root (removed, or held by someone: a held item is under the user's slot) is marked
+  **Gone** and locked; it is found again by id if it comes back. **Remove Gone** deletes such stand-ins from Blender.
+- **Hide** hides a stand-in and its lamps in the viewport; fetches keep it hidden, and its moves aren't sent.
+- Deleting a stand-in in Blender only stops tracking: the next fetch brings it back (hide it instead).
+
+**Send Moves** (`worldview.send_moves`) takes the unlocked, visible, not gone stand-ins whose place differs from the
+one last read. It reads their slots first (one batch) and skips, with a note, any that is gone, renamed, no longer at
+the root, or moved in Resonite since the fetch. The rest get one `updateSlot` each with position, rotation and scale
+only, in one batch, converted with `convert.transform`. After `READBACK_DELAY` (0.25 s) they are read again: a place
+that didn't stick (driven by ProtoFlux, physics, held) marks the stand-in **Moves Itself**, locks it and puts it at
+Resonite's place. Nothing is ever sent for locked stand-ins, and nothing is deleted, reparented or added.
+
+**Left alone by the rest.** `sync.synced_objects` skips stand-ins and the collection (also when it is picked as the
+Collection), so sync and diagnostics never send or count them and they never become ResoBuild lamps.
+`lightbake.can_bake` refuses them. They are disabled for render, so the bake neither sees them nor lights with their
+lamps; **In Bake** turns that on per item: its shapes cast shadows and its lamps count as Live (their bounce light is
+baked, their direct light is Resonite's).
+
+Checked against the fake world (`test_worldview.py`) and read-only against a live world (`worldview_probe.py`). That
+`updateSlot` on a hand-placed item sticks, and how a driven or held item answers, needs a live write.
+
 ## Terrain pipeline
 
 ```
@@ -812,5 +904,8 @@ None known.
 - **Water is a flat plane.** Rivers are carved channels in the terrain; there's no river water surface.
 - **Version dependency.** Sending reference lists in one pass relies on Resonite 2026.11 / ResoniteLink 0.13
   (see `REF_LIST_TWO_PASS`).
+- **Resonite World stand-ins are approximate.** Imported meshes show as collider boxes or markers, only the first
+  material counts, particle effects and text aren't shown, cloud pictures only when Resonite's folders hold the
+  original file.
 - **Not built (ideas from the original plan):** texel-density UV tools for props, a palette / atlas manager,
   spawn points, lights and other Resonite extras, and offline package export.

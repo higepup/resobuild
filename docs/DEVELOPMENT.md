@@ -24,10 +24,12 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `lamps.py`: lamps as Resonite lights.
   - `diagnostics.py`: texture, mesh and light statistics from a dry run of the sync.
   - `optimize.py`: suggestions from those statistics, with the buttons that apply them.
+  - `worldview.py`: the Resonite World collection (stand-ins for things placed in the world by hand) and Send Moves.
   - `viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
   - `__init__.py`: add-on registration, properties, operators, sidebar panel, auto-sync.
 - `tools/`: test scripts, `fakeworld.py` (an in-memory Resonite world for sync tests that don't need Resonite; it
-  can also pretend a texture fails to convert),
+  can also pretend a texture fails to convert, hold slots placed by hand and keep a driven slot from moving),
+  `worldview_probe.py` (what Fetch World makes of a live world, read only),
   `shot_viz.py` (overlay screenshots) and the dev install scripts.
 - `docs/`: this page and [ARCHITECTURE.md](ARCHITECTURE.md). User documentation (features, usage, the art
   workflow) is in the [wiki](https://github.com/higepup/resobuild/wiki).
@@ -92,6 +94,7 @@ They leave their scene in the world to look at.
 | `test_viz_persist.py` | no | no | Tiling settings in the stack panel, one chunk for unchunked objects, snapshots and thumbnails surviving a rename, save + reopen and a duplicate. |
 | `test_scatter_source.py` | no | no | Add Scatter Layer never picks a source holding the terrain or the layer (falls back to `RB Assets`, warns otherwise); the Collection picker refuses such collections. |
 | `test_sync_bugs.py` | no | no | Sync against an in-memory fake world: an edit in collection B survives a sync of A, a failed sync keeps edits, the default material survives reuse, a scene sync skips excluded and render-disabled collections while their scatter instances still work. |
+| `test_worldview.py` | no | no | The Resonite World collection against the fake world: which root children get stand-ins, their kinds (shapes, images found in the data folder or by content, lights, collider boxes, markers), places that round-trip exactly with rotation and non-uniform scale, quads facing like Resonite's, lamps with the same type, range, brightness and direction; sync, diagnostics and the bake leaving them alone; locked items never sent, only the moved unlocked one sent, skipped when moved in Resonite since the fetch, Moves Itself when a place doesn't stick, conflicts going to Resonite; found again after the ids change, Gone, Hide, a deleted stand-in coming back, nothing in the world written but slot moves. |
 | `test_reconnect.py` | no | no | Connecting to a world synced before, against the fake world: a build renamed or parented elsewhere, a renamed collection, slots taken out of the build, copies, a file closed without saving, a uid lost to an undo; moves in Resonite come to Blender, also under parents, and Blender wins when both moved. |
 | `test_shapes_visibility.py` | no | no | Against the fake world: shape keys become blendshapes on a `SkinnedMeshRenderer` (basis with keys at 0, deltas through modifiers), value changes update only the weights, lost weights are repaired, chunked objects bake; slots follow the eye icon, the viewport toggle, hidden collections and render visibility, collision-only objects only render visibility. |
 | `test_surface_brushes.py` | no | no | Surface layer brushes against the fake world: paint and erase per layer, paint wins over rules, the later layer wins on overlap, paint on the base layer, path brushes, moving and deleting brushes, scatter following painted areas, sync skipping `RB Brushes`, the brush panel's way back to the terrain. |
@@ -103,6 +106,7 @@ They leave their scene in the world to look at.
 | `test_scale.py` | optional | no | A 1 km world end to end with timings: tiled generation (under 60 s), LOD triangle counts, scatter triangles. With a URL: first sync (under 120 s) and no-op resyncs (under 3 s, everything reused). |
 | `test_incremental.py` | **required** | no | Incremental sync without the add-on registered: first sync, no-op, move, geometry edit, material edit in place, unlit → lit flip, delete + duplicate with hand-made content present, Rebuild all keeps hand-added components. |
 | `test_changes.py` | **required** | no | Change tracking with the add-on registered: no-op reuses everything, transform-only change, geometry edit converts only the terrain and its scatter layers, setting change, a chunk deleted in-world is repaired, Rebuild all, and a final full conversion that must find nothing to change. |
+| `worldview_probe.py` | **required** | no | Not a pass/fail test: runs Fetch World into an empty scene over a connection that refuses every write, and prints the items by kind with examples, what was skipped and why, and which pictures were found on disk. |
 | `spike.py` | optional | no | The original link spike: a terrain, a crate and a parented unlit pillar. Without a URL (or with `--dry-run`) it only converts and prints the data. |
 | `shot_viz.py` | no | **yes** | Not a pass/fail test: opens a Blender window, builds a terrain and screenshots each overlay channel plus the whole window. |
 
@@ -129,6 +133,7 @@ blender -b --factory-startup --python tools/test_scatter_source.py
 blender -b --factory-startup --python tools/test_scatter_spacing.py
 blender -b --factory-startup --python tools/test_sync_bugs.py
 blender -b --factory-startup --python tools/test_reconnect.py
+blender -b --factory-startup --python tools/test_worldview.py
 blender -b --factory-startup --python tools/test_shapes_visibility.py
 blender -b --factory-startup --python tools/test_surface_brushes.py
 blender -b --factory-startup --python tools/test_resize.py
@@ -145,6 +150,7 @@ blender -b --factory-startup --python tools/spike.py -- ws://localhost:<port>
 
 # Resonite required
 blender -b --factory-startup --python tools/test_incremental.py -- ws://localhost:<port>
+blender -b --factory-startup --python tools/worldview_probe.py -- ws://localhost:<port>   # read only: prints what Fetch World makes of the world
 blender -b --factory-startup --python tools/test_changes.py -- ws://localhost:<port>
 
 # needs a window (no -b)
