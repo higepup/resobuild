@@ -10,7 +10,7 @@ import uuid
 
 import bpy
 
-from . import convert, lamps, lightbake
+from . import convert, lamps, lightbake, vertexlight
 from .lightbake import can_bake, fold
 
 P = bpy.props
@@ -24,7 +24,9 @@ def _settings() -> dict:
         "layout": P.EnumProperty(name="Layout", default="PACKED", description="How the light is laid out in its map", items=[
             ("PACKED", "Packed", "A fresh unwrap with the same detail on every surface"),
             ("TEXTURE", "Same as Texture", "The texture UVs' own layout, so light pixels line up with texture pixels. "
-                                           "Faces that share texture space get their own copy of it")]),
+                                           "Faces that share texture space get their own copy of it"),
+            ("VERTEX", "Vertex Colours", "Light in the meshes' vertex colours: no light textures and no lightmap UVs. "
+                                         "For props and finely meshed objects; big faces show it coarsely")]),
         "split": P.BoolProperty(
             name="One Map per Material", default=False,
             description="Give every material its own light map, laid out like its texture (with extra copies beside it "
@@ -104,9 +106,11 @@ def state(group, objs, live) -> str:
     changed) or OK. Cheap enough for drawing. live: names of the live lamps."""
     if not objs:
         return "EMPTY"
+    if group.layout == "VERTEX":
+        return vertexlight.state(objs, live)
     maps = [o.reso_lightmap for o in objs]
     if not any(maps):
-        return "NEW"
+        return "CHANGED" if any(o.get("rb_vlight_uid") for o in objs) else "NEW"
     tags = [list(o.get("rb_light_set") or ()) for o in objs]
     if (not all(maps) or len({m.get("rb_light_uid") for m in maps}) > 1 or any(len(t) != 6 for t in tags)
             or len({t[0] for t in tags}) > 1 or len({t[1] for t in tags}) != len(objs) or int(tags[0][2]) != len(objs)
@@ -133,6 +137,8 @@ def _ready(scene, group, log) -> list:
 
 
 def make_uvs(context, group, log=print) -> str:
+    if group.layout == "VERTEX":
+        raise ValueError("Vertex Colours needs no lightmap UVs")
     objs = _ready(context.scene, group, log)
     density = lightbake.make_uvs(context, objs, int(group.size), log, layout_of(group))
     return f"Lightmap UVs for {len(objs)} object(s): {density:.0f} pixels per metre"
@@ -143,8 +149,13 @@ def bake(context, group, log=print) -> str:
     hidden = [o.name for o in objs if o.hide_render or not o.visible_get()]
     if hidden:
         log(f"hidden, but baked as if visible: {', '.join(hidden)}")
+    if group.layout == "VERTEX":
+        vertexlight.bake(context, objs, group.samples, group.sky, log, group.name)
+        return f"Baked vertex light for {len(objs)} object(s); Sync sends it"
     lightbake.bake(context, objs, int(group.size), group.samples, group.sky, group.ao, group.ao_distance, log,
                    layout_of(group), group.name)
+    for o in objs:
+        vertexlight.clear(o)  # from an earlier Vertex Colours bake
     return f"Baked light for {len(objs)} object(s); Sync sends it"
 
 
@@ -251,9 +262,10 @@ class RESOBUILD_OT_clear_light(bpy.types.Operator):
     def execute(self, context):
         g = active(context.scene)
         objs = list(context.selected_objects) if self.selected else members(context.scene, g) if g else []
-        objs = [o for o in objs if o.type == "MESH" and o.reso_lightmap]
+        objs = [o for o in objs if o.type == "MESH" and (o.reso_lightmap or o.get("rb_vlight_uid"))]
         for o in objs:
             lightbake.clear(o)
+            vertexlight.clear(o)
         self.report({"INFO"}, f"Removed baked light from {len(objs)} object(s)")
         return {"FINISHED"}
 
@@ -410,7 +422,7 @@ class RESOBUILD_PT_light(bpy.types.Panel):
             col.operator("resobuild.light_group_remove", text="", icon="REMOVE")
         if obj is not None and can_bake(obj):
             own = group_of(s, obj)
-            if own is None and obj.reso_lightmap:
+            if own is None and (obj.reso_lightmap or obj.get("rb_vlight_uid")):
                 box = layout.box()
                 box.label(text=f"{obj.name} has baked light but no group", icon="INFO")
                 row = box.row(align=True)
@@ -435,38 +447,46 @@ def _draw_group(layout, s, g, objs):
             row = col.row(align=True)
             op = row.operator("resobuild.light_group_objects", text=o.name, emboss=False)
             op.action, op.object = "SELECT", o.name
-            if o.reso_lightmap:
+            if o.reso_lightmap or o.get("rb_vlight_uid"):
                 row.prop(o, "reso_lightmap_on", text="", icon="LIGHT")
             op = row.operator("resobuild.light_group_objects", text="", icon="X", emboss=False)
             op.action, op.object = "REMOVE", o.name
 
     col = layout.column()
     col.prop(g, "layout")
+    vertex = g.layout == "VERTEX"  # no maps: no size, split or occlusion, and no lightmap UVs
     if g.layout == "TEXTURE":
         col.prop(g, "split")
-    col.prop(g, "size", text="Largest Map" if g.layout == "TEXTURE" else "Map Size")
+    if not vertex:
+        col.prop(g, "size", text="Largest Map" if g.layout == "TEXTURE" else "Map Size")
     col.prop(g, "samples")
     col.prop(g, "sky")
-    row = col.row(align=True)
-    row.prop(g, "ao")
-    sub = row.row(align=True)
-    sub.enabled = g.ao
-    sub.prop(g, "ao_distance", text="Distance")
+    if not vertex:
+        row = col.row(align=True)
+        row.prop(g, "ao")
+        sub = row.row(align=True)
+        sub.enabled = g.ao
+        sub.prop(g, "ao_distance", text="Distance")
     text, icon = _STATES[_drawn[g.uid][1]]
     col.label(text=text, icon=icon)
-    col.operator("resobuild.light_uv", icon="UV")
+    if not vertex:
+        col.operator("resobuild.light_uv", icon="UV")
     row = col.row(align=True)
     row.operator("resobuild.bake_light", icon="LIGHT")
     if len(s.reso_light_groups) > 1:
         row.operator("resobuild.bake_light", text="Bake All Groups").all_groups = True
 
     light = next((o.reso_lightmap for o in objs if o.reso_lightmap), None)
-    if light is None:
+    lit = next((o for o in objs if o.get("rb_vlight_uid")), None) if vertex or light is None else None
+    if light is None and lit is None:
         return
     box = layout.box()
     box.prop(g, "use")
-    box.prop(light, "reso_light_strength")
-    box.prop(light, "reso_light_filter")
+    if lit is not None:  # vertex light: Strength is on the objects (kept the same on all of them)
+        box.prop(lit, "reso_vlight_strength")
+    else:
+        box.prop(light, "reso_light_strength")
+        box.prop(light, "reso_light_filter")
     mats = [m for m in dict.fromkeys(convert.slot_material(x) for o in objs for x in o.material_slots) if m]
     if mats:
         sub = box.column(align=True)
@@ -478,7 +498,7 @@ def _draw_group(layout, s, g, objs):
 
 # ------------------------------------------------------------------------------------------- registration
 def _get_use(group):
-    return any(o.reso_lightmap_on for o in members(group.id_data, group) if o.reso_lightmap)
+    return any(o.reso_lightmap_on for o in members(group.id_data, group) if o.reso_lightmap or o.get("rb_vlight_uid"))
 
 
 def _set_use(group, value):

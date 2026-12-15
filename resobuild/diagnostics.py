@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 import bpy
 import numpy as np
 
-from . import lamps, lightbake, splat, sync
+from . import lamps, lightbake, splat, sync, vertexlight
 from .link import Link
 
 KINDS = ("Textures", "Baked light", "Baked occlusion", "Blend maps")
@@ -166,14 +166,15 @@ class DrySyncer(sync.Syncer):
             tag = by_id.get(value.get("targetId")) if isinstance(value, dict) else None
             if tag:
                 self.material_textures.setdefault(cid, set()).add(tag)
-                self.found[tag].kind = _KIND_OF_MEMBER.get(key, self.found[tag].kind)
+                if not type_name.startswith("PBS_VertexColor"):  # its emission map is the albedo texture itself
+                    self.found[tag].kind = _KIND_OF_MEMBER.get(key, self.found[tag].kind)
         return cid
 
     def _note_use(self, m, mat_uids, per_metre):
         """Remember which Blender materials show a texture, and how far it is stretched."""
         tags = self.material_textures.get(self.material(m, mat_uids.get(m, "default")), ())
         splats = isinstance(m, splat.SplatSet)
-        sources = m.mats if splats else [m.mat if isinstance(m, lightbake.BakedMaterial) else m]
+        sources = m.mats if splats else [m.mat if isinstance(m, (lightbake.BakedMaterial, vertexlight.LitMaterial)) else m]
         for t in (self.found[x] for x in tags):
             if t.kind != "Textures":
                 continue
