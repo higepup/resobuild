@@ -112,17 +112,18 @@ def _all_images(obj) -> set:
 ONLY = 1000   # added to a triangle's material slot: shown with baked light only (see mark_baked_only)
 
 
-def mark_baked_only(obj, arrays, avatar_lamps) -> np.ndarray:
+def mark_baked_only(obj, arrays, avatar_lamps, vertex=False) -> np.ndarray:
     """Material slots per triangle, plus ONLY where real lights are ignored (the material's `reso_light_react`).
     Automatic: on faces turned towards a lamp for avatars, as the bake already holds its light. Per face, because
-    houses often use one material inside and outside, and the outside should keep reacting to the sun."""
+    houses often use one material inside and outside, and the outside should keep reacting to the sun.
+    vertex: the object's light is in its vertex colours (vertexlight), not in maps."""
     near = lamps.reaching(avatar_lamps, obj)
     facing = lamps.facing(near, obj, arrays) if near else np.zeros(len(arrays.tris), bool)
     out = arrays.tri_mat.copy()
     slots = [convert.slot_material(s) for s in obj.material_slots]
     for i in np.unique(arrays.tri_mat):
         mat = slots[i] if 0 <= i < len(slots) else None
-        if i < 0 or not material_bakes(mat) or images(obj, mat) is None:
+        if i < 0 or not material_bakes(mat) or (not vertex and images(obj, mat) is None):
             continue
         react = convert.setting(mat, "reso_light_react", "AUTO") if mat is not None else "AUTO"
         of = arrays.tri_mat == i
