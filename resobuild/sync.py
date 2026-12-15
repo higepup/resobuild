@@ -16,6 +16,8 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
                                                                      blendshapes), colliders
         Light                      tag rb:light:<settings hash>      Light (lamps that are live)
       <child object> ...
+    <group> (merged)               tag rb:atlas:<group uid>:<hash>   MeshRenderer, MeshCollider (an atlas group with
+                                                                     Merge Meshes: its objects as one mesh)
 
 - Each sync compares Blender with those tags: a moved/renamed/hidden object is a slot update; an object's
   components are rebuilt only when its mesh, materials or collider settings change (the hash in its tag).
@@ -23,6 +25,7 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
   saved with its uids (see reconnect). A slot moved in Resonite moves its object in Blender, unless that was moved
   too: then Blender wins.
 - Meshes and textures are content-addressed: imported once, shared, removed when nothing uses them.
+- Objects in an atlas group (atlas.py) show their textures from the group's atlas pages, one material per page.
 - A material keeps its component; colour/texture changes update it in place.
 - Shape keys become blendshapes (unless the object is chunked or collision only: then they are baked). Their
   values are the renderer's BlendShapeWeights, compared with the world on every sync, so a value change is a
@@ -43,11 +46,13 @@ import json
 import os
 import time
 import uuid
+from types import SimpleNamespace
 
 import bpy
+import numpy as np
 from mathutils import Matrix
 
-from . import convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat, vertexlight, worldview
+from . import atlas, convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat, vertexlight, worldview
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, i as i32, ref, uri
 from .reconnect import tag as _tag, val as _val
 
@@ -173,6 +178,7 @@ def forget():
     _edited.clear()
     _CACHE.clear()
     _ROOTS.clear()
+    atlas.forget()
 
 
 def is_active(obj, collision_only=None) -> bool:
@@ -258,7 +264,7 @@ def _float_list(values, ids=()) -> dict:
 class _Job:
     """Components to (re)build on one slot once the objects pass has decided what changes."""
     __slots__ = ("sid", "fetch", "data", "mats", "kind", "collision_only", "box", "existing", "lods", "cull",
-                 "old_lod_slots", "weights")
+                 "old_lod_slots", "weights", "collider")
 
     def __init__(self, sid, fetch, data, mats, kind, collision_only, box, lods=(), cull=0.0, old_lod_slots=(),
                  weights=None):
@@ -268,6 +274,7 @@ class _Job:
         self.lods, self.cull = list(lods), cull  # coarser (MeshData, mats) levels; cull below this screen size
         self.old_lod_slots = list(old_lod_slots)
         self.existing: list = []
+        self.collider = None  # a mesh of its own for the MeshCollider (a merged atlas group), else the renderer's
 
 
 class Syncer:
@@ -300,6 +307,10 @@ class Syncer:
         self._cur_textures = None
         self.mat_digest: dict[str, str] = {}  # material uid -> digest of what it was sent as this sync
         self.weight_checks: list[tuple[str, list[float]]] = []  # (slot id, weights) of existing skinned slots
+        self.plans: list = []      # atlas.Plan of each atlas group with objects in this sync
+        self.plan_of: dict = {}    # object -> its group's plan
+        self.atlas_slots: dict = {}  # group uid -> its merged slot as loaded
+        self.atlas_live: set = set()
 
     # ------------------------------------------------------------------ helpers
     def known_members(self, type_name: str) -> set[str]:
@@ -482,7 +493,8 @@ class Syncer:
     def material(self, mat, uid: str) -> str:
         """Material component id; created, updated in place, or replaced when unlit/lit flips. `mat` is a Blender
         material (None: the default one), a splat.SplatSet (a terrain's blended layers) or a
-        lightbake.BakedMaterial (a material with baked light) or a vertexlight.LitMaterial (with baked vertex light)."""
+        lightbake.BakedMaterial (a material with baked light) or a vertexlight.LitMaterial (with baked vertex light) or an
+        atlas.AtlasMaterial (a page of an atlas group's textures)."""
         if uid in self.mat_done:
             return self.mat_done[uid]
         pan = offset_id = None
@@ -494,10 +506,9 @@ class Syncer:
         elif isinstance(mat, vertexlight.LitMaterial):
             type_name, members, digest, name = self._vertex_members(mat)
         else:
-            info = convert.material_info(mat)
+            info, tex = self._albedo(mat)
             name = info.name
-            tex = self.texture(info.image, info.point_filter) if info.image else None
-            pan = pan_mod.settings(mat) if tex else None
+            pan = pan_mod.settings(mat) if tex and not isinstance(mat, atlas.AtlasMaterial) else None
             type_name = "UnlitMaterial" if info.unlit else "PBS_Metallic"
             digest = _h(type_name, info.color, info.alpha_clip, info.alpha_blend, tex and self._tex_tag_of(tex))
             col = colorx(*info.color)
@@ -565,6 +576,14 @@ class Syncer:
         self.add(self.q.add_slot(sid, "Scroll", tag=tag), "Panner2D", members)
         return True
 
+    def _albedo(self, mat):
+        """(convert.MaterialInfo, albedo texture component or None) of a Blender material or an atlas material."""
+        if isinstance(mat, atlas.AtlasMaterial):
+            info = convert.MaterialInfo(mat.name, mat.color, None, mat.point, mat.unlit, mat.alpha_clip, mat.alpha_blend)
+            return info, self.texture_file(mat.path, mat.name, mat.point)
+        info = convert.material_info(mat)
+        return info, self.texture(info.image, info.point_filter) if info.image else None
+
     def _splat_members(self, ss: "splat.SplatSet"):
         """PBS_ColorSplatMetallic members for a set of up to 4 layers: the colour map (bilinear, clamped), packed
         height map (point) and each layer's albedo texture and colour, all four slots filled; plus a digest."""
@@ -601,8 +620,7 @@ class Syncer:
     def _baked_members(self, bm: "lightbake.BakedMaterial"):
         """PBS_MultiUV_Metallic (or _Specular, for baked light only) members for a material with baked light: albedo on the first UV channel, the baked
         emission and occlusion maps on the second; plus a digest and the slot name."""
-        info = convert.material_info(bm.mat)
-        tex = self.texture(info.image, info.point_filter) if info.image else None
+        info, tex = self._albedo(bm.mat)
 
         def baked(img, fmt=None):
             # compressed: a 1024 map takes 1.4 MB of video memory as BC7, 5.6 MB uncompressed. Maps up to RAW_MAPS go
@@ -637,8 +655,7 @@ class Syncer:
         """PBS_VertexColorMetallic (or _Specular, for baked light only) members for a material with baked vertex light:
         emission = its own texture x its colour x Strength x the vertex colours (the light); plus a digest and the
         slot name."""
-        info = convert.material_info(lit.mat)
-        tex = self.texture(info.image, info.point_filter) if info.image else None
+        info, tex = self._albedo(lit.mat)
         tint = [lit.gain * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4) for c in info.color[:3]]
         members = {"AlbedoColor": colorx(*info.color), "AlbedoTexture": ref(tex),
                    "Smoothness": f(0.0), "Metallic": f(0.0),
@@ -657,11 +674,15 @@ class Syncer:
         digest = _h(type_name, info.color, info.alpha_clip, tex and self._tex_tag_of(tex), [round(c, 6) for c in tint])
         return type_name, members, digest, f"{info.name} (baked light)"
 
+    @staticmethod
+    def _bakes(mat) -> bool:
+        return mat.bakes if isinstance(mat, atlas.AtlasMaterial) else lightbake.material_bakes(mat)
+
     def _vertex_lit(self, mat, obj, mat_uids, only=False):
         """The vertex-light version of a material on an object (the material itself if it has none), sent or
         updated in place. only: the version that ignores real lights."""
         uid = vertexlight.light(obj)
-        if uid is None or not lightbake.material_bakes(mat):
+        if uid is None or not self._bakes(mat):
             return mat
         key = (mat, "vertex", uid, only)
         if key not in self.baked:
@@ -670,21 +691,35 @@ class Syncer:
             self.material(lit, mat_uids[lit])
         return self.baked[key]
 
-    def _baked(self, mat, obj, mat_uids, only=False):
+    def _baked(self, mat, obj, mat_uids, only=False, src=lightbake.ANY):
         """The baked-light version of a material on an object (the material itself if it has none), sent or updated
-        in place. only: the version that ignores real lights."""
-        found = lightbake.images(obj, mat)
+        in place. only: the version that ignores real lights. src: for an atlas material, the original material whose
+        maps the faces show (a light map per material), or ANY for the object's one shared map."""
+        atlased = isinstance(mat, atlas.AtlasMaterial)
+        if not atlased:
+            src = lightbake.ANY
+        found = lightbake.images(obj, src if atlased else mat)
         if found is None and lightbake.images(obj) is None:
             return self._vertex_lit(mat, obj, mat_uids, only)
-        if found is None or not lightbake.material_bakes(mat):
+        if found is None or not self._bakes(mat):
             return mat
-        key = (mat, found[0]["rb_light_uid"], found[1] is not None, only)
+        key = (mat, found[0]["rb_light_uid"], found[1] is not None, only, src)
         if key not in self.baked:
-            bm = self.baked[key] = lightbake.BakedMaterial(
-                mat, *found, lightbake.point_filter(mat, obj), only)
-            mat_uids[bm] = lightbake.uid_for(mat_uids.get(mat, "default"), bm)
+            if atlased:  # like the atlas's own filter, unless the bake has one for all
+                fixed = convert.setting(found[0], "reso_light_filter", "FOLLOW")
+                point = fixed == "CLOSEST" if fixed != "FOLLOW" else mat.point
+            else:
+                point = lightbake.point_filter(mat, obj)
+            bm = self.baked[key] = lightbake.BakedMaterial(mat, *found, point, only)
+            mat_uids[bm] = self._baked_uid(mat, src, bm, mat_uids)
             self.material(bm, mat_uids[bm])
         return self.baked[key]
+
+    @staticmethod
+    def _baked_uid(mat, src, bm, mat_uids) -> str:
+        """An atlas material shows a light map per material as one baked material per original material."""
+        own = "" if src is lightbake.ANY else mat_uids.get(src, "default")
+        return lightbake.uid_for(mat_uids.get(mat, "default") + own, bm)
 
     def _lamp(self, obj, sid, slot):
         """Create, replace or remove a lamp's Resonite light, on a tagged child slot that turns it: Blender's lamps
@@ -774,6 +809,8 @@ class Syncer:
         self.where = {self.root["id"]: Matrix.Identity(4)}  # slot id -> transform relative to the root
         for s, pid, at in reconnect.walk(self.root):
             self._take(s, pid, at)
+        self.atlas_slots = {_tag(s).split(":")[2]: s for s in self.root["children"]
+                            if _tag(s).startswith("rb:atlas:")}
         self._find_strays(known)
         self.flush()
 
@@ -887,6 +924,8 @@ class Syncer:
                             "ScreenRelativeTransitionHeight": f(screen),
                             "Renderers": {"$type": "list", "elements": [ref(r) for r in renderers]}}})
                     self.add(job.sid, "LODGroup", {"LODs": {"$type": "list", "elements": lod_elements}})
+            if job.collider is not None:
+                collider_mesh = self.mesh(job.collider, "")
             if job.kind == "mesh":
                 self.add(job.sid, "MeshCollider", {"Mesh": ref(collider_mesh), "Type": enum("Static", "ColliderType"),
                                                    "CharacterCollider": b(True)})
@@ -911,8 +950,9 @@ class Syncer:
     def _mats(self, obj, data, blend=None, mat_uids=None):
         """Material per submesh: the object's slot when it has one, else the evaluated mesh's own (merged scatter
         and other realized instances bring their materials with them). The blended top faces' submesh
-        (splat.SPLAT) and side submeshes (splat.side_code) get the chunk's splat.SplatSets ({code: set}). With
-        mat_uids, an object with baked light gets the baked versions of its materials."""
+        (splat.SPLAT) and side submeshes (splat.side_code) get the chunk's splat.SplatSets ({code: set}); atlased
+        faces (atlas.code) their group's atlas material. With mat_uids, an object with baked light gets the baked
+        versions of its materials."""
         if not data:
             return []
         slots = obj.material_slots
@@ -920,6 +960,19 @@ class Syncer:
         for i in data.material_indices:
             if i < 0:
                 out.append((blend or {}).get(i))
+                continue
+            if i >= atlas.BASE:
+                k, slot, only = atlas.decode(i)
+                am = self.plan_of[obj].materials[k]
+                if mat_uids is None:
+                    out.append(am)
+                    continue
+                src = lightbake.ANY
+                if slot >= 0:
+                    src = convert.slot_material(slots[slot]) if slot < len(slots) else None
+                    if src is None and slot < len(data.materials):
+                        src = data.materials[slot]
+                out.append(self._baked(am, obj, mat_uids, only, src))
                 continue
             only = mat_uids is not None and i >= lightbake.ONLY
             i -= lightbake.ONLY if only else 0
@@ -947,31 +1000,7 @@ class Syncer:
         weights = convert.shape_weights(obj) if not collision_only and chunk <= 0 else None
 
         # unchanged since the last sync, and the world still holds what we sent: reuse it, convert nothing
-        settings = self._settings_key(obj)
-        if settings[-1] is not None:  # blended layers: their materials' content goes into the splat materials
-            settings.append([self.mat_digest.get(mat_uids.get(convert.slot_material(s), "default"))
-                             for s in obj.material_slots])
-        baked = not collision_only and lightbake.images(obj) is not None
-        # light in the vertex colours instead (a light map wins when there are both)
-        vlit = not collision_only and not baked and obj.type == "MESH" and vertexlight.light(obj) is not None
-        if baked or vlit:  # before the reuse check: their materials follow edits to the originals even when nothing is rebuilt
-            for m in {convert.slot_material(s) for s in obj.material_slots} or {None}:
-                maps = lightbake.images(obj, m) if baked else vlit
-                for only in (False, True) if maps else ():
-                    if baked:
-                        u = lightbake.uid_for(mat_uids.get(m, "default"), lightbake.BakedMaterial(m, *maps, only=only))
-                    else:
-                        u = vertexlight.uid_for(mat_uids.get(m, "default"),
-                                                vertexlight.LitMaterial(m, vertexlight.light(obj), 1.0, only))
-                    if u in self.materials:  # in the world; whether something still uses it shows below
-                        was_used = f"rb:mat:{u}" in self.used
-                        self._baked(m, obj, mat_uids, only)
-                        if not was_used:
-                            self.used.discard(f"rb:mat:{u}")
-            if self.avatar_lamps:  # which faces ignore real lights depends on where those lamps are
-                settings.append([[lamps.live_light(o)["type"], [round(v, 4) for r in
-                                 obj.matrix_world.inverted_safe() @ o.matrix_world for v in r]]
-                                 for o in lamps.reaching(self.avatar_lamps, obj)])
+        settings, baked, vlit = self._object_settings(obj, mat_uids, collision_only)
         slot = self.objects.get(uid)
         entry = self.cache.get(uid) if self.cache is not None else None
         if (entry is not None and not force and uid not in self.dirty and entry["settings"] == settings
@@ -1007,6 +1036,8 @@ class Syncer:
                                          light_slots=vertexlight.light_slots(obj) if vlit else None)
         if (baked or vlit) and arrays is not None:
             arrays.tri_mat = lightbake.mark_baked_only(obj, arrays, self.avatar_lamps, vertex=vlit)
+        if obj in self.plan_of and arrays is not None:  # atlased faces: UVs into their rects, atlas materials
+            arrays = self.plan_of[obj].remap(obj, arrays, split=baked and bool(len(getattr(obj, "reso_lightmaps", ()))))
         kind = "mesh" if collision_only else str(convert.setting(obj, "reso_collider", "none")).lower()
         chunked = arrays is not None and chunk > 0
         # blended surface layers: top faces of each chunk get a splat material (marked SPLAT in tri_mat), steep faces
@@ -1141,6 +1172,45 @@ class Syncer:
         self._cur_meshes = self._cur_textures = None
         return sid
 
+    def _object_settings(self, obj, mat_uids, collision_only):
+        """(settings fingerprint, has a light map, has vertex light) of an object. Its baked materials are brought up
+        to date here, before the reuse check: they follow edits to the originals even when nothing is rebuilt."""
+        settings = self._settings_key(obj)
+        if settings[-1] is not None:  # blended layers: their materials' content goes into the splat materials
+            settings.append([self.mat_digest.get(mat_uids.get(convert.slot_material(s), "default"))
+                             for s in obj.material_slots])
+        plan = self.plan_of.get(obj)
+        if plan is not None:  # where every atlased material's rect is
+            settings.append(plan.digest)
+        baked = not collision_only and lightbake.images(obj) is not None
+        # light in the vertex colours instead (a light map wins when there are both)
+        vlit = not collision_only and not baked and obj.type == "MESH" and vertexlight.light(obj) is not None
+        if baked or vlit:
+            split = baked and bool(len(getattr(obj, "reso_lightmaps", ())))
+            pairs = {}  # (material, original) as _mats asks for them
+            for m in {convert.slot_material(s) for s in obj.material_slots} or {None}:
+                am = plan.material_for(m) if plan is not None else None
+                pairs[(m, lightbake.ANY) if am is None else (am, m if split else lightbake.ANY)] = None
+            for mat, src in pairs:
+                look = src if isinstance(mat, atlas.AtlasMaterial) else mat
+                maps = lightbake.images(obj, look) if baked else vlit
+                for only in (False, True) if maps else ():
+                    if baked:
+                        u = self._baked_uid(mat, src, lightbake.BakedMaterial(mat, *maps, only=only), mat_uids)
+                    else:
+                        u = vertexlight.uid_for(mat_uids.get(mat, "default"),
+                                                vertexlight.LitMaterial(mat, vertexlight.light(obj), 1.0, only))
+                    if u in self.materials:  # in the world; whether something still uses it shows below
+                        was_used = f"rb:mat:{u}" in self.used
+                        self._baked(mat, obj, mat_uids, only, src)
+                        if not was_used:
+                            self.used.discard(f"rb:mat:{u}")
+            if self.avatar_lamps:  # which faces ignore real lights depends on where those lamps are
+                settings.append([[lamps.live_light(o)["type"], [round(v, 4) for r in
+                                 obj.matrix_world.inverted_safe() @ o.matrix_world for v in r]]
+                                 for o in lamps.reaching(self.avatar_lamps, obj)])
+        return settings, baked, vlit
+
     @staticmethod
     def _settings_key(obj):
         """Everything besides geometry that decides what an object syncs as; cheap to read every sync."""
@@ -1202,6 +1272,103 @@ class Syncer:
             kind = str(convert.setting(orig, "reso_collider", "none")).lower()
             self.source_cache[key] = (data, self._mats(orig, data), kind, self._box(orig) if kind == "box" else None)
         return self.source_cache[key]
+
+    def sync_merged(self, plan, mat_uids, depsgraph, force):
+        """One slot for the merged members of an atlas group (Merge Meshes): one mesh in the root's space, one renderer
+        with a submesh per material, and a MeshCollider from the members that have one."""
+        objs = plan.merged
+        key = f"atlas:{plan.uid}"
+        uids = [convert.setting(o, "reso_uid", "") for o in objs]
+        settings = [plan.digest]
+        for o in objs:  # also brings their baked materials up to date
+            settings.append([self._object_settings(o, mat_uids, False)[0],
+                             [round(v, 6) for row in o.matrix_world for v in row]])
+        name = f"{plan.name} (merged)"
+        slot = self.atlas_slots.get(plan.uid)
+        self.atlas_live.add(plan.uid)
+        entry = self.cache.get(key) if self.cache is not None else None
+        if (entry is not None and not force and not self.dirty & set(uids) and entry["settings"] == settings
+                and slot is not None and _tag(slot) == entry["tag"]
+                and all(t in self.meshes for t in entry["meshes"])
+                and all(u in self.materials and u not in self.mats_replaced for u in entry["mat_uids"])):
+            if _val(slot, "name") != name:
+                self.q.update_slot(slot["id"], name=name)
+            self.used.update(entry["meshes"])
+            self.used.update(f"rb:mat:{u}" for u in entry["mat_uids"])
+            self.new_cache[key] = entry
+            self.stats["reused"] += 1
+            return slot["id"]
+
+        parts, colliders, finals = [], [], {}
+        for o in objs:
+            baked = lightbake.images(o) is not None
+            vlit = not baked and vertexlight.light(o) is not None
+            a = convert.mesh_arrays(o, depsgraph, lightmap=baked,
+                                    light_slots=vertexlight.light_slots(o) if vlit else None)
+            if a is None:
+                continue
+            if baked or vlit:
+                a.tri_mat = lightbake.mark_baked_only(o, a, self.avatar_lamps, vertex=vlit)
+            a = plan.remap(o, a)
+            codes = [int(c) for c in np.unique(a.tri_mat)]
+            mats = self._mats(o, SimpleNamespace(material_indices=codes, materials=a.materials), None,
+                              mat_uids if baked or vlit else None)
+            lut = np.array([finals.setdefault(m, len(finals)) for m in mats], np.int32)  # code -> merged submesh
+            a.tri_mat = lut[np.searchsorted(codes, a.tri_mat)]
+            a = atlas.to_world(a, convert.to_reso_matrix(o.matrix_world))
+            parts.append(a)
+            if str(convert.setting(o, "reso_collider", "none")).lower() == "mesh":
+                colliders.append(a)
+        if not parts:
+            self.atlas_live.discard(plan.uid)
+            return None
+        data = convert.pack(atlas.concat(parts))
+        order = list(finals)
+        mats = [order[i] for i in data.material_indices]
+        kind = "mesh" if colliders else "none"
+        cdata = None
+        if colliders and len(colliders) < len(parts):  # collide with the members that had a mesh collider only
+            cdata = convert.pack(convert.MeshArrays(
+                pos=np.concatenate([c.pos for c in colliders]), nor=np.concatenate([c.nor for c in colliders]),
+                uv=None, col=None, tris=np.concatenate([c.tris + n for c, n in zip(
+                    colliders, np.cumsum([0] + [len(c.pos) for c in colliders[:-1]]))]).astype(np.int32),
+                tri_mat=np.zeros(sum(len(c.tris) for c in colliders), np.int32)))
+        config = _h(data.digest[:16], [mat_uids.get(m, "default") for m in mats], kind,
+                    cdata.digest[:16] if cdata else None)
+        tag = f"rb:atlas:{plan.uid}:{config}"
+        meshes = []
+        for d in (data, cdata):
+            if d is not None:
+                self.mesh(d, name)
+                meshes.append(f"rb:mesh:{d.digest[:16]}")
+        if slot is None:
+            sid = self.q.add_slot(self.root["id"], name, tag=tag)
+            rebuild = True
+            self.stats["created"] += 1
+        else:
+            sid = slot["id"]
+            changes = {}
+            if _val(slot, "name") != name:
+                changes["name"] = name
+            for k, want, axes in (("position", (0, 0, 0), "xyz"), ("rotation", (0, 0, 0, 1), "xyzw"),
+                                  ("scale", (1, 1, 1), "xyz")):
+                have = _val(slot, k) or {}
+                if any(abs(have.get(a, w) - w) > EPS for a, w in zip(axes, want)):
+                    changes[k] = want
+            rebuild = _tag(slot) != tag or force or self._stale(mats, mat_uids, data)
+            if rebuild:
+                changes["tag"] = tag
+                self.stats["rebuilt"] += 1
+            if changes:
+                self.q.update_slot(sid, **changes)
+        if rebuild:
+            job = _Job(sid, slot is not None, data, mats, kind, False, None)
+            job.collider = cdata
+            self.jobs.append(job)
+        used = sorted({mat_uids.get(m, "default") for m in mats})
+        self.used.update(f"rb:mat:{u}" for u in used)
+        self.new_cache[key] = {"settings": settings, "tag": tag, "meshes": meshes, "mat_uids": used}
+        return sid
 
     def build_components(self, mat_uids):
         """Read the current components of every existing slot being rebuilt (one batch), then queue the rebuilds."""
@@ -1283,10 +1450,12 @@ class Syncer:
         # scatter layers bring their sources' materials (merged meshes carry them; instances use them)
         self.instances: dict[str, list] = {}
         self.source_cache: dict = {}
+        sources = set()
         for o in objs:
             sc = getattr(o, "reso_scatter", None)
             if sc is not None and sc.collection is not None:
-                mats |= {s.material for so in sc.collection.all_objects for s in so.material_slots if s.material}
+                sources |= {s.material for so in sc.collection.all_objects for s in so.material_slots if s.material}
+        mats |= sources
         inst_mode = {o.name for o in objs if getattr(getattr(o, "reso_scatter", None), "mode", "") == "INSTANCES"
                      and o.reso_scatter.collection is not None}
         if inst_mode:
@@ -1297,10 +1466,26 @@ class Syncer:
         mat_uids = ensure_uids(sorted(mats, key=lambda m: m.name))
         # blended and baked materials have longer uids, made from these
         self.recognize(mat_uids, {u: s for u, s in self.materials.items() if len(u) == 12}, bpy.data.materials)
+        # atlas groups: their atlased materials become pages of the group's atlas
+        self.plans = atlas.build(bpy.context.scene, objs, depsgraph)
+        self.plan_of = {o: p for p in self.plans for o in p.members}
+        absorbed = set().union(*(p.absorbed for p in self.plans))  # merged members get no slot of their own
+        hidden = set().union(*(p.hidden for p in self.plans))
+        own = set(sources)  # materials something still shows as themselves
+        for o in objs:
+            p = self.plan_of.get(o)
+            if o not in hidden:
+                own |= {m for m in map(convert.slot_material, o.material_slots) if m and (p is None or m not in p.of)}
+        for p in self.plans:
+            for am in p.materials:
+                mat_uids[am] = am.uid
         # assets: materials first, so a material replaced because lit/unlit flipped is known before any object
         # decides whether its renderer needs rebuilding
-        for m in sorted(mats, key=lambda m: m.name):
+        for m in sorted(mats & own, key=lambda m: m.name):
             self.material(m, mat_uids[m])
+        for p in self.plans:
+            for am in p.materials:
+                self.material(am, am.uid)
         self.flush()
         for cid, type_name in self.offset_resets:
             self.set_members(cid, type_name, {"TextureOffset": f2(0.0, 0.0)})
@@ -1309,9 +1494,17 @@ class Syncer:
         # objects and chunks: slots first (new ones get client IDs, so children can name them as parent)
         slot_of: dict = {}
         for obj in sorted(objs, key=depth):
-            parent = obj.parent if obj.parent in in_set else None
+            if obj in absorbed:
+                continue
+            parent = obj.parent
+            while parent in absorbed:  # a merged parent has no slot: the next one up that has
+                parent = parent.parent
+            parent = parent if parent in in_set else None
             slot_of[obj] = self.sync_object(obj, obj_uids[obj], slot_of[parent] if parent else self.root["id"],
                                             parent.matrix_world if parent else None, mat_uids, depsgraph, force)
+        for p in self.plans:
+            if p.merged:
+                self.sync_merged(p, mat_uids, depsgraph, force)
         self.build_components(mat_uids)
         self.flush()
         self.fill_ref_lists()
@@ -1319,10 +1512,14 @@ class Syncer:
         self.flush()
 
         # garbage collection: deleted objects (their slots go, with anything parented under them)
-        live = set(obj_uids.values())
+        live = {u for o, u in obj_uids.items() if o not in absorbed}
         for uid, slot in self.objects.items():
             if uid not in live:
                 self.q.remove_slot(slot["id"], may_fail=True)  # may be gone already with a removed parent
+                self.stats["removed"] += 1
+        for uid, slot in self.atlas_slots.items():  # merged groups that aren't merged any more
+            if uid not in self.atlas_live:
+                self.q.remove_slot(slot["id"])
                 self.stats["removed"] += 1
         # unused assets
         for container, prefix in ((self.tex_root, "rb:tex:"), (self.mesh_root, "rb:mesh:")):
