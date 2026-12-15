@@ -560,4 +560,32 @@ def png_file(rgba8: np.ndarray) -> str:
     if not os.path.exists(out):
         with open(out, "wb") as fh:
             fh.write(data)
+    opaque_files[out] = bool(rgba8[..., 3].min(initial=255) == 255)
+    return out
+
+
+# PNGs written by png_file: whether every pixel is opaque. Resonite compresses those as BC1 (half a byte per pixel)
+# whether or not the file has an alpha channel, so diagnostics need the pixels, not the header
+opaque_files: dict[str, bool] = {}
+
+
+def changed_copy(path: str, note: str) -> str:
+    """A copy of a PNG or JPEG file that shows the same pixels but has other bytes: `note` in a private ancillary chunk
+    (PNG) or a comment (JPEG). Resonite then sees a new asset, not one it failed to convert before."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    text = note.encode()
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        body = b"rbRt" + text  # ancillary, private, safe to copy
+        extra = struct.pack(">I", len(text)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        data, ext = data[:33] + extra + data[33:], ".png"  # right after IHDR (8 + 25 bytes)
+    elif data[:2] == b"\xff\xd8":
+        data, ext = data[:2] + b"\xff\xfe" + struct.pack(">H", len(text) + 2) + text + data[2:], ".jpg"
+    else:
+        raise ValueError(f"not a PNG or JPEG file: {path}")
+    folder = os.path.join(tempfile.gettempdir(), "resobuild")
+    os.makedirs(folder, exist_ok=True)
+    out = os.path.join(folder, hashlib.sha256(data).hexdigest()[:16] + ext)
+    with open(out, "wb") as fh:
+        fh.write(data)
     return out

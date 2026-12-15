@@ -4,8 +4,10 @@ The numbers come from a dry run of the sync itself: `DrySyncer` converts everyth
 an empty pretend world and writes down what it would have sent. So shared textures count once, and filtering,
 compression, chunks, LODs, instances and baked materials are all as Resonite gets them. No connection is needed.
 
-Video memory is an estimate: uncompressed textures take 4 bytes per pixel, compressed ones 1/2 (BC1, no alpha
-channel) or 1 (BC3, alpha channel), plus a third for mipmaps. Resonite users can also lower their texture size limit.
+Video memory is an estimate of what Resonite allocates: uncompressed textures take 4 bytes per pixel. Compressed ones
+take what sync asks for (BC7: 1 byte), else what Resonite picks from the pixels: BC1 (1/2 byte) when every pixel is
+opaque, also in a file with an alpha channel, and BC3 (1 byte) otherwise. Plus a third for mipmaps. Resonite users can
+also lower their texture size limit.
 """
 from __future__ import annotations
 
@@ -17,13 +19,14 @@ from dataclasses import dataclass, field
 import bpy
 import numpy as np
 
-from . import lamps, lightbake, splat, sync
+from . import convert, lamps, lightbake, splat, sync
 from .link import Link
 
 KINDS = ("Textures", "Baked light", "Baked occlusion", "Blend maps")
 _KIND_OF_MEMBER = {"EmissiveMap": "Baked light", "OcclusionMap": "Baked occlusion", "ColorMap": "Blend maps",
                    "PackedHeightMap": "Blend maps"}
 MIPMAPS = 4 / 3
+BYTES_PER_PIXEL = {"RGBA32": 4, "BC1": 0.5, "BC3": 1, "BC7": 1}
 
 
 # ------------------------------------------------------------------------------------------- results
@@ -39,19 +42,26 @@ class Texture:
     images: set = field(default_factory=set)      # names of the Blender images it comes from (identical ones share it)
     density: float | None = None   # pixels per metre where it is stretched the most (0: no UVs)
     materials: set = field(default_factory=set)   # names of the Blender materials showing it
+    opaque: bool | None = None     # every pixel is opaque (None: not known, the alpha channel decides)
+    preferred: str | None = None   # the compressed format sync asks for (PreferredFormat), as in BYTES_PER_PIXEL
+
+    @property
+    def picked(self) -> str:
+        """The format Resonite picks when compressing it by itself."""
+        return "BC1" if self.opaque or (self.opaque is None and not self.alpha) else "BC3"
+
+    @property
+    def format(self) -> str:
+        return "RGBA32" if self.uncompressed else self.preferred or self.picked
 
     @property
     def vram(self) -> int:
-        return int(self.width * self.height * (4 if self.uncompressed else 1 if self.alpha else 0.5) * MIPMAPS)
+        return int(self.width * self.height * BYTES_PER_PIXEL[self.format] * MIPMAPS)
 
     @property
     def vram_smooth(self) -> int:
         """Its memory with Linear filtering, so compressed."""
-        return int(self.width * self.height * (1 if self.alpha else 0.5) * MIPMAPS)
-
-    @property
-    def format(self) -> str:
-        return "uncompressed" if self.uncompressed else "compressed"
+        return int(self.width * self.height * BYTES_PER_PIXEL[self.preferred or self.picked] * MIPMAPS)
 
 
 @dataclass
@@ -86,6 +96,26 @@ class Report:
     def users(self, texture) -> list:
         """Names of the objects showing a texture."""
         return [o.name for o in self.objects if any(self.textures[t] is texture for t in o.textures)]
+
+
+_opaque: dict[str, bool] = {}   # content hash -> every pixel is opaque
+
+
+def opaque(path: str, alpha: bool, image=None) -> bool | None:
+    """Whether every pixel of a texture file is opaque: known for files without an alpha channel and the PNGs the
+    add-on writes itself; else read from the Blender image it comes from (None without one)."""
+    if not alpha:
+        return True
+    if path in convert.opaque_files:
+        return convert.opaque_files[path]
+    if image is None or not image.has_data and not image.size[0]:
+        return None
+    key = sync._file_hash(path)
+    if key not in _opaque:
+        px = np.empty(image.size[0] * image.size[1] * image.channels, np.float32)
+        image.pixels.foreach_get(px)
+        _opaque[key] = image.channels < 4 or bool(px[3::image.channels].min(initial=1.0) >= 1 - 0.5 / 255)
+    return _opaque[key]
 
 
 def image_info(path: str) -> tuple[int, int, bool]:
@@ -146,17 +176,24 @@ class DrySyncer(sync.Syncer):
         self.pending_textures, self.pending_meshes = [], []
         self.q = self.link.queue()
 
+    def _watch(self, tag, cid):
+        pass  # nothing is loaded, so there is nothing to watch
+
     def texture(self, img, point):
         cid = super().texture(img, point)
         self.found[self._tex_tag_of(cid)].images.add(img.name)
         return cid
 
-    def texture_file(self, path, name, point, clamp=False, compress=False):
-        cid = super().texture_file(path, name, point, clamp, compress)
+    def texture_file(self, path, name, point, clamp=False, compress=False, fmt=None):
+        cid = super().texture_file(path, name, point, clamp, compress, fmt)
         tag = self._tex_tag_of(cid)
         if tag not in self.found:
             w, h, alpha = image_info(path)
-            self.found[tag] = Texture(name, w, h, alpha, (point or clamp) and not compress, os.path.getsize(path))
+            raw = (point or clamp) and not compress
+            # the Blender image of the same name, if any: textures and baked maps are sent under their image's name
+            self.found[tag] = Texture(name, w, h, alpha, raw, os.path.getsize(path),
+                                      opaque=None if raw else opaque(path, alpha, bpy.data.images.get(name)),
+                                      preferred=None if raw or not fmt else fmt.split("_")[0])
         return cid
 
     def add(self, slot, type_name, members=None):
@@ -275,7 +312,7 @@ def as_text(report: Report, names=None) -> str:
     if found:
         lines += ["", "Suggestions:"] + [f"  {x.title} (saves {f'~{size_text(x.saves)}' if x.saves else x.saving}). "
                                          f"{x.effect}" for x in found]
-    lines += ["", "Textures (video memory, size, format, kind, name, used by):"]
+    lines += ["", "Textures (video memory, size, format in Resonite, kind, name, used by):"]
     for t in report.textures_of(report.pick(names)):
         users = report.users(t)
         lines.append(f"  {size_text(t.vram):>8}  {t.width} x {t.height}  {t.format}  {t.kind}  {t.name}  "
@@ -414,7 +451,8 @@ class RESOBUILD_PT_diagnostics(bpy.types.Panel):
         for t in tex[:scene.reso_diag_rows]:
             split = col.split(factor=0.68, align=True)
             split.operator("resobuild.diag_select", text=t.name, emboss=False).tag = tags[id(t)]
-            split.label(text=f"{size_text(t.vram)}  {t.width}" + ("" if t.width == t.height else f" x {t.height}"))
+            split.label(text=f"{size_text(t.vram)}  {t.width}" + ("" if t.width == t.height else f" x {t.height}")
+                        + f"  {t.format}")
         heavy = [o for o in r.pick(names) if o.active and o.triangles][:scene.reso_diag_rows]
         if heavy:
             col = layout.column(align=True)
