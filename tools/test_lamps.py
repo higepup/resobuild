@@ -12,7 +12,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fakeworld import URL, WORLD, sync  # noqa: E402
 import resobuild  # noqa: E402
-from resobuild import lamps, lightbake  # noqa: E402
+from resobuild import lamps, lightbake, lightgroups  # noqa: E402
 
 failures = []
 
@@ -245,9 +245,7 @@ check("the bake remembers its live lamps", list(part["rb_light_live"]) == ["Lamp
 run()
 check("with a live lamp the inside reacts to it", not comps("PBS_MultiUV_Specular"))
 
-scene.reso_light_layout, scene.reso_light_size, scene.reso_light_samples = "TEXTURE", "512", 4
-house.select_set(True)
-bpy.context.view_layer.objects.active = house
+lightgroups.add_group(scene, [house], layout="TEXTURE", size="512", samples=4)
 check("the operators use the layout", bpy.ops.resobuild.light_uv() == {"FINISHED"}
       and lightbake.texture_size(house) > 0 and bpy.ops.resobuild.bake_light() == {"FINISHED"})
 
@@ -264,10 +262,8 @@ for k, m_ in enumerate((0, 1, 1, 2)):
     two.data.polygons[k].material_index = m_
 also = mesh("Also", [at(0)], [SQ], b_, (0, 2, -1))
 pair = [two, also]
-scene.reso_light_size, scene.reso_light_split = "1024", True
-for o in scene.objects:
-    o.select_set(o in pair)
-bpy.context.view_layer.objects.active = two
+group = lightgroups.add_group(scene, pair, size="1024", split=True)
+check("a new group starts with the current one's settings", (group.layout, group.samples) == ("TEXTURE", 4))
 check("the operator bakes a map per material", bpy.ops.resobuild.bake_light() == {"FINISHED"})
 maps = {i.material.name: i for i in two.reso_lightmaps}
 check("only materials that show baked light get one", set(maps) == {"A", "B"}, maps)
@@ -324,7 +320,7 @@ run()
 check("a material added later has no baked light yet", "Late (baked light)" not in emissive()
       and any(WORLD.slots[c["slot"]]["name"] == "Late" for c in comps("PBS_Metallic")))
 two.material_slots[0].material = a
-scene.reso_light_split = False
+group.split = False
 bpy.ops.resobuild.bake_light()
 check("switching it off goes back to one map", not len(two.reso_lightmaps) and two.reso_lightmap == also.reso_lightmap)
 run()

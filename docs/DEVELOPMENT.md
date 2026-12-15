@@ -18,6 +18,7 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
     procedural assets.
   - `splat.py`: blended surface layers (colour and height maps, sets of 4 per chunk, viewport preview).
   - `lightbake.py`: baked lighting (lightmap UVs, Cycles bake, baked materials).
+  - `lightgroups.py`: light groups (what is baked together), their settings, operators and panel.
   - `lightlayout.py`: lightmap UVs in the textures' layout. No Blender imports.
   - `lamps.py`: lamps as Resonite lights.
   - `diagnostics.py`: texture, mesh and light statistics from a dry run of the sync.
@@ -80,6 +81,7 @@ They leave their scene in the world to look at.
 | `test_pixel_setup.py` | no | no | Pixel-sharp textures covers every material of all selected objects (the active object when nothing is selected), and a blended terrain's layer materials rather than its previews. |
 | `test_pan.py` | no | no | Scrolling textures: the Blender preview moves like Panner2D's formula (wrapping, ping-pong, negative speeds), its nodes come and go cleanly, playback isn't seen as an edit; against the fake world the Panner2D targets the material's `TextureOffset`, is updated in place, repaired, removed with the offset reset, and follows a lit/unlit flip. |
 | `test_lightbake.py` | no | no | Baked lighting: lightmap UVs without overlaps and at the density reported, 8 UV maps, a small CPU bake (brightness, colour, what is left out, nothing left behind), and against the fake world the materials, second UV channel, Strength, re-bakes, chunks and switching it off. About 80 s. |
+| `test_lightgroups.py` | no | no | Light groups: adding, moving and taking out objects, renames and duplicates, settings per group, baking one or all without a selection, what asks for a new bake, objects taken out keeping their light with their own materials, the panel, files from before groups. |
 | `test_lamps.py` | no | no | Against the fake world: the texture layout (pixels line up, stacked, tiled and mirrored faces, too little space, one map per material), lamps as lights (type, direction, brightness, edits), Live and Avatars and Props with small bakes. |
 | `test_diagnostics.py` | no | no | Diagnostics: texture sizes and formats, totals for all or selected objects, every suggestion and its button, the panel, and the same counts of meshes, textures, draw calls and colliders as a sync to the fake world. |
 | `test_material_settings.py` | no | no | The Unlit / Cutout / Transparent / Scroll buttons set every material of the selected objects (a blended terrain's layer materials, not its previews), Scroll only where there is an image, each keeping its own values unless one's are copied to all; the panel lists every material with its own toggles. |
@@ -113,6 +115,7 @@ blender -b --factory-startup --python tools/test_assets.py [-- --preview out.png
 blender -b --factory-startup --python tools/test_pixel_setup.py
 blender -b --factory-startup --python tools/test_pan.py
 blender -b --factory-startup --python tools/test_lightbake.py
+blender -b --factory-startup --python tools/test_lightgroups.py
 blender -b --factory-startup --python tools/test_lamps.py
 blender -b --factory-startup --python tools/test_diagnostics.py
 blender -b --factory-startup --python tools/test_material_settings.py

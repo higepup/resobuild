@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import bpy
 
-from . import convert, lightbake
+from . import convert, lightbake, lightgroups
 from .diagnostics import MIPMAPS, size_text
 
 SHARP_ENOUGH = 1200   # pixels per metre: about what a headset can show from 1 m away
@@ -181,11 +181,12 @@ def apply(context, report, s: Suggestion, log=print) -> str:
     if s.key == "SHARE":
         scene = context.scene
         group = [bpy.data.objects[n] for n in s.objects if n in bpy.data.objects]
-        old = scene.reso_light_layout, scene.reso_light_split
-        lightbake.bake(context, group, 4096, scene.reso_light_samples, scene.reso_light_sky,
-                       any(i.ao for o in group for i in o.reso_lightmaps), scene.reso_light_ao_distance, log, "TEXTURE")
-        if old == ("TEXTURE", True):
-            scene.reso_light_split = False  # or the next Bake Lighting would split it again
+        own = next(filter(None, (lightgroups.group_of(scene, o) for o in group)), None)
+        if own is None:
+            own = lightgroups.add_group(scene, group, group[0].name,
+                                        ao=any(i.ao for o in group for i in o.reso_lightmaps))
+        own.layout, own.split, own.size = "TEXTURE", False, "4096"  # the next Bake Lighting does the same
+        lightbake.bake(context, group, 4096, own.samples, own.sky, own.ao, own.ao_distance, log, "TEXTURE", own.name)
         return f"{len(group)} object(s) now share one light map"
     if s.key == "ONE_FILTER":
         for o in objs:
@@ -195,6 +196,9 @@ def apply(context, report, s: Suggestion, log=print) -> str:
     if s.key == "NO_AO":
         for o in objs:
             lightbake.remove_occlusion(o)
+            own = lightgroups.group_of(context.scene, o)
+            if own:
+                own.ao = False  # or the next Bake Lighting would bring it back
         return f"Removed baked occlusion from {len(objs)} object(s)"
     if s.key == "DECIMATE":
         for o in objs:

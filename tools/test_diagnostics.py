@@ -14,7 +14,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fakeworld import URL, WORLD, sync  # noqa: E402
 import resobuild  # noqa: E402
-from resobuild import convert, diagnostics as diag, lightbake  # noqa: E402
+from resobuild import convert, diagnostics as diag, lightbake, lightgroups  # noqa: E402
 
 failures = []
 
@@ -189,7 +189,7 @@ for k, p in enumerate(wall2.data.polygons):
 for o in scene.objects:
     o.select_set(o == wall2)
 bpy.context.view_layer.objects.active = wall2
-scene.reso_light_layout, scene.reso_light_split, scene.reso_light_size, scene.reso_light_samples = "TEXTURE", True, "2048", 1
+group = lightgroups.add_group(scene, [wall2], "Walls", layout="TEXTURE", split=True, size="2048", samples=1)
 for o, at in zip(lights, ((40, -3, 0), (43, 0, 1), (40, 3, 3), (37, 1, -3))):
     o.data.reso_light_mode, o.data.energy, o.location = "BAKED", 100, at
 bpy.ops.resobuild.bake_light()
@@ -198,7 +198,7 @@ check("separate maps: sharing one is suggested", "SHARE" in offers() and offers(
 check("select its objects", bpy.ops.resobuild.optimize_select(key="SHARE", title=offers()["SHARE"].title) == {"FINISHED"}
       and bpy.context.selected_objects == [wall2])
 check("Bake Shared", press("SHARE") and not len(wall2.reso_lightmaps) and wall2.reso_lightmap
-      and not scene.reso_light_split and "SHARE" not in offers())
+      and not group.split and "SHARE" not in offers())
 before = diag.summary(diag._reports[scene.name])["textures"][1]
 w0 = bpy.data.materials["W0"].node_tree.nodes["Image Texture"]
 w0.interpolation = "Closest"
@@ -212,7 +212,7 @@ bpy.ops.resobuild.bake_light()
 check("a re-bake keeps the filter", wall2.reso_lightmap.reso_light_filter == "LINEAR")
 w0.interpolation = "Linear"
 check("Remove occlusion", press("NO_AO") and wall2.reso_lightmap and not wall2.reso_lightmap_ao
-      and not a.reso_lightmap_ao and not diag.summary(diag._reports[scene.name])["kinds"]["Baked occlusion"][0])
+      and not a.reso_lightmap_ao and not group.ao and not diag.summary(diag._reports[scene.name])["kinds"]["Baked occlusion"][0])
 
 big.hide_render = True
 huge.node_tree.nodes["Image Texture"].image = bpy.data.images["Tiny"]

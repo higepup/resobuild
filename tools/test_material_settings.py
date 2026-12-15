@@ -10,7 +10,7 @@ import bpy
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import resobuild  # noqa: E402
-from resobuild import lightbake, splat  # noqa: E402
+from resobuild import lightgroups, splat  # noqa: E402
 
 failures = []
 
@@ -139,11 +139,12 @@ check("a blended terrain's layer materials, not its previews", all(m.reso_unlit 
       and not any(s.material.reso_unlit for s in t.material_slots if s.material.get("rb_preview_of")))
 select(a, a)
 a.reso_lightmap = bpy.data.images.new("light", 4, 4)
+lightgroups.add_group(bpy.context.scene, [a])
 react = {}
 for is_open in (False, True):
     bpy.context.scene.reso_show_react = is_open
     lay = Layout()
-    lightbake.RESOBUILD_PT_light.draw(SimpleNamespace(layout=lay), bpy.context)
+    lightgroups.RESOBUILD_PT_light.draw(SimpleNamespace(layout=lay), bpy.context)
     react[is_open] = [m for m, k in lay.props if k == "reso_light_react"]
 check("React to real lights folds too", react == {False: [], True: ma}, react)
 bpy.ops.object.empty_add()
