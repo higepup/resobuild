@@ -412,15 +412,17 @@ class Syncer:
         return self.texture_file(convert.image_file(img), img.name, point)
 
     def texture_file(self, path: str, name: str, point: bool, clamp: bool = False, compress: bool = False,
-                     fmt: str | None = None) -> str:
+                     fmt: str | None = None, exact: bool = False) -> str:
         """StaticTexture2D component id for a PNG/JPG file (content-addressed: imported once). clamp: the edges
         don't wrap (blend colour maps); uncompressed when point filtered (pixel art) or clamped (weights), unless compress
         is set (baked maps). fmt: the compressed format to ask for (a FORMATS key), else Resonite picks BC1 for opaque
-        pixels and BC3 for others. The tag changes with the format, so a world gets the texture again when it does."""
+        pixels and BC3 for others. The tag changes with the format, so a world gets the texture again when it does.
+        exact: keep the size even when it is close to a power of two (atlas pages). Resonite otherwise resizes a converted
+        texture within 5% of one (`PowerOfTwoAlignThreshold`), which would blur the pixels packed into it."""
         raw = (point or clamp) and not compress
         fmt = None if raw else fmt
         tag = (f"rb:tex:{_file_hash(path)}:{'P' if point else 'B'}{'C' if clamp else ''}{'Z' if point and compress else ''}"
-               f"{FORMATS[fmt] if fmt else ''}")
+               f"{FORMATS[fmt] if fmt else ''}{'E' if exact and not raw else ''}")
         self.used.add(tag)
         if self._cur_textures is not None:
             self._cur_textures.add(tag)
@@ -442,6 +444,8 @@ class Syncer:
         }
         if fmt:  # only used when DirectLoad is off
             members["PreferredFormat"] = enum_n(fmt, "TextureCompression")
+        if exact and not raw:  # DirectLoad never resizes
+            members["PowerOfTwoAlignThreshold"] = f(0.0)
         members = self._filter("StaticTexture2D", members)
         cid = self.q.add_component(slot, "StaticTexture2D", members)
         self.pending_textures.append((path, members))
@@ -580,7 +584,7 @@ class Syncer:
         """(convert.MaterialInfo, albedo texture component or None) of a Blender material or an atlas material."""
         if isinstance(mat, atlas.AtlasMaterial):
             info = convert.MaterialInfo(mat.name, mat.color, None, mat.point, mat.unlit, mat.alpha_clip, mat.alpha_blend)
-            return info, self.texture_file(mat.path, mat.name, mat.point)
+            return info, self.texture_file(mat.path, mat.name, mat.point, exact=True)
         info = convert.material_info(mat)
         return info, self.texture(info.image, info.point_filter) if info.image else None
 
