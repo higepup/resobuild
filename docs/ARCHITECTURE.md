@@ -143,7 +143,7 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 |---|---|---|
 | `rb:root` | `ResoBuild: <collection>` at the world root | |
 | `rb:assets`, `rb:textures`, `rb:materials`, `rb:meshes` | `Assets` and its three folders | |
-| `rb:tex:<file hash>:<P\|B>[C][Z]` | one per texture (P = Point, B = Bilinear, C = clamped edges: blend colour maps and small baked maps; Z = point filtered but compressed: large baked maps) | `StaticTexture2D` |
+| `rb:tex:<file hash>:<P\|B>[C][Z][7]` | one per texture (P = Point, B = Bilinear, C = clamped edges: blend colour maps and small baked maps; Z = point filtered but compressed: baked maps; 7 = BC7 asked for: baked light) | `StaticTexture2D`, and `Texture2DAssetMetadata` when Resonite converts it |
 | `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`) | `PBS_Metallic`, `UnlitMaterial`, `PBS_ColorSplatMetallic` or, for a material with baked light (uid `<material uid>l<hash>`), `PBS_MultiUV_Metallic` |
 | `rb:pan:<settings hash>` | `Scroll`, child of a material whose texture scrolls | `Panner2D` |
 | `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
@@ -252,16 +252,19 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
 - **One Map per Material** (`MATERIAL` in code) lays out and bakes every material separately, so its map starts with
   the texture's own layout. `Object.reso_lightmaps` then holds the maps by material, and `reso_lightmap` the first one.
   All maps of a bake share the ID, peak and Strength. `rb_light_slots` records the materials and which faces have them;
-  a change there needs new UVs. A material added later shows no baked light until the next bake. It takes more video
-  memory than one shared map (a 15-material house: about 170 MB against 45 MB).
+  a change there needs new UVs. A material added later shows no baked light until the next bake. It can take more video
+  memory than one shared map: a house with 15 maps of 2048 and 20 of 1024 takes about 126 MB, one shared 4096 map
+  25 MB (but coarser, as that much doesn't fit in 4096).
 - **The bake** runs on temporary copies: diffuse direct + indirect light without colour, at half resolution for Packed
   and at up to 4x the map's (at most 2048² in all, or the maps' own size) for Same as Texture, averaged per pixel and
   island; denoised by a compositor render in a temporary scene; the texture colour, as sync sends it, at full resolution; and the
   materials' own emission if any glows. Objects hidden in the viewport or in render and `*_col` objects cast no shadows.
   Sun lamps and the World are left out unless **Include Sun and Sky** is on, because the Resonite world has its own.
   `convert.measuring_shapes` keeps change tracking and auto-sync from seeing the temporary changes.
-- **Storage.** The maps are PNGs packed in the .blend, on `Object.reso_lightmap` and `reso_lightmap_ao`. The light map
-  is divided by its peak (at most 1, white on screen; a higher one makes dark areas of an 8-bit map grainy), and `EmissiveColor` (linear) is peak x **Strength**, so
+- **Storage.** The maps are PNGs packed in the .blend, on `Object.reso_lightmap` and `reso_lightmap_ao`. Occlusion is
+  blurry by nature, so its map has half the light map's size, but at least 64 (`lightbake.occlusion_size`); both read
+  the lightmap UVs, so their sizes needn't match. Bakes from before keep their full-size occlusion until baked again.
+  The light map is divided by its peak (at most 1, white on screen; a higher one makes dark areas of an 8-bit map grainy), and `EmissiveColor` (linear) is peak x **Strength**, so
   Strength changes need no new bake. A re-bake keeps Strength, Filter and
   `rb_light_uid`, so materials update in place. It gets a new ID when objects outside it still show the old maps (taken out of the group), or the
   two bakes would share their materials. Maps painted on by hand are
@@ -271,7 +274,15 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
   follows with a new bake.
 - The baked maps are filtered like the material's own texture (Closest -> Point) unless the bake's **Filter** says
   otherwise; a material without a texture
-  follows the first textured one on its object. Maps up to 1024 go uncompressed with DirectLoad, larger ones compressed.
+  follows the first textured one on its object.
+- **Formats.** Light maps go compressed as BC7 (`PreferredFormat`, 1 byte per pixel), occlusion compressed in the
+  format Resonite picks: BC1 (half a byte), as the maps are opaque. Both with DirectLoad off, which would ignore the
+  format. BC7 costs as much as BC3, twice BC1, but keeps dark gradients smooth where BC1 bands. A 2048 light map with
+  occlusion now takes 5.6 + 0.7 MB (before: 2.8 + 2.8 MB, both BC1), a 1024 one 1.4 + 0.17 MB (before: 5.6 + 5.6 MB,
+  uncompressed). Maps up to 256 (`sync.RAW_MAPS`) still go uncompressed with DirectLoad: a 256 map then takes 0.35 MB
+  instead of 0.09 MB, and it can't fail to load (see [Content addressing](#content-addressing-and-garbage-collection)).
+  Occlusion stays BC1 rather than the one-channel BC4 (same size): the shader reads it as sRGB, and whether the
+  renderer decodes a BC4 texture as sRGB isn't in Resonite's managed code, so it couldn't be checked.
 - Unlit, transparent and scrolling materials keep their normal component (`PBS_MultiUV_Metallic` has no transparent
   mode). Terrain, scatter, water and instanced scatter sources show no baked light.
 
@@ -301,8 +312,12 @@ run against a pretend empty world: it converts everything like a first sync, sen
 renderers and meshes. So anything sync does differently later shows up without changes here. `test_diagnostics.py`
 compares it with a real sync.
 
-- Video memory is estimated from each file's size in pixels: 4 bytes per pixel uncompressed, 1/2 (BC1) or 1 (BC3) when
-  compressed, plus a third for mipmaps. A file with an alpha channel counts as BC3 even when it is fully opaque.
+- Video memory is estimated from each file's size in pixels and the format Resonite allocates (shown per texture in
+  the panel and the report): 4 bytes per pixel uncompressed (RGBA32), 1 for BC7 where sync asks for it, else what
+  Resonite picks from the pixels (on Windows; from the decompiled `StaticTextureProvider`): BC1 (1/2) when every
+  pixel is opaque, also in a file with an alpha channel, BC3 (1) otherwise. Plus a third for mipmaps. Whether pixels
+  are opaque is known for files without an alpha channel and for the PNGs the add-on writes (`convert.opaque_files`);
+  for other files it is read from the Blender image, once per file content.
 - Triangles and draw calls are at full detail, before LODs and culling, and leave hidden objects out. Their textures
   and meshes do count.
 - Reports are kept per scene until Blender closes.
@@ -327,11 +342,25 @@ settings, can be undone, and analyze again:
 - **Meshes** are tagged with the first 16 hex characters of a SHA-256 over the import header and payload.
   **Textures** with a SHA-256 of the PNG file plus the filter mode. Identical meshes and textures are imported
   once and shared; a reverted edit reuses the old asset.
-- **Uncompressed textures use `DirectLoad`** (pixel art, weight and height maps). Otherwise Resonite converts each
-  one to a variant first, and that failed for about 4% of imports (9 of 240, against 0 of 240 with DirectLoad;
-  "Could not gather asset variant" in its log). It remembers the failure for the session, also for a re-import of
-  the same file. A chunk whose weight map is missing shows all its layers mixed evenly. Sync turns DirectLoad on for
-  textures sent before it did this. DirectLoad always decodes RGB as sRGB, whatever `PreferredProfile` says, so
+- **Uncompressed textures use `DirectLoad`** (pixel art, weight and height maps, baked maps up to 256). Otherwise
+  Resonite converts each one to a variant first, and that failed for about 4% of imports (9 of 240, against 0 of 240
+  with DirectLoad; "Could not gather asset variant" in its log). It remembers the failure for the session, also for a
+  re-import of the same file. A chunk whose weight map is missing shows all its layers mixed evenly. Sync turns
+  DirectLoad on for textures sent before it did this (tags ending in exactly `P`, `PC` or `BC`; compressed ones keep
+  it off).
+- **Converted textures that don't load are imported again.** Each converted texture (DirectLoad off: smooth textures,
+  baked maps) gets a `Texture2DAssetMetadata` on its slot pointing at it. Sync reads its `ActualLoadedVariant`, which
+  Resonite's `Texture2D` sets once a variant's data is loaded (`Width` and `Format` are no help: they are set from the
+  variant asked for, before it loads). A texture still without one is noted with the time (`sync._unloaded`, per
+  Blender session); if a sync at least `RETRY_AFTER` (120 s) later still sees none, it imports a copy of the file
+  whose bytes differ (a private `rbRt` PNG chunk or a JPEG comment, `convert.changed_copy`) and sets the new URL on
+  the same component. Resonite's local asset store names assets by content, so the copy is a new asset with no
+  remembered failure. The tag stays the same. Each further try waits twice as long, at most `RETRIES` (2) per texture
+  and session; a texture that loads is forgotten. The wait keeps textures that are still converting (BC7 is slow to
+  encode, and a world that was just opened loads everything) from being imported again. If a Resonite build doesn't
+  report `ActualLoadedVariant`, nothing is retried. Checked against the fake world only (`test_lightbake.py`); that
+  Resonite reports the member through ResoniteLink and that a changed copy converts where the original failed still
+  need a live test. DirectLoad always decodes RGB as sRGB, whatever `PreferredProfile` says, so
   weight and height maps are stored sRGB encoded (`splat.srgb_encoded`; alpha is linear either way). Plain values
   would reach the shader too low, and zero-weight layers would show through around every border.
 - **Materials** are addressed by uid, not content: a colour or texture change updates the existing component in
