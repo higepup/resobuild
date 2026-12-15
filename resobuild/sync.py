@@ -7,7 +7,8 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
       Textures/<image>             tag rb:tex:<content hash>:<P|B>[C][Z][7]  StaticTexture2D (and
                                                                      Texture2DAssetMetadata when converted)
       Materials/<material>         tag rb:mat:<material uid>:<hash>  PBS_Metallic / UnlitMaterial /
-                                                                     PBS_MultiUV_Metallic (baked light)
+                                                                     PBS_MultiUV_Metallic (baked light) /
+                                                                     PBS_VertexColorMetallic (baked vertex light)
         Scroll                     tag rb:pan:<settings hash>        Panner2D driving its TextureOffset
       Meshes/<object>              tag rb:mesh:<mesh hash>           StaticMesh
     <object>                       tag rb:obj:<object uid>:<hash>:<transform>
@@ -46,7 +47,7 @@ import uuid
 import bpy
 from mathutils import Matrix
 
-from . import convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat
+from . import convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat, vertexlight
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, i as i32, ref, uri
 from .reconnect import tag as _tag, val as _val
 
@@ -479,7 +480,7 @@ class Syncer:
     def material(self, mat, uid: str) -> str:
         """Material component id; created, updated in place, or replaced when unlit/lit flips. `mat` is a Blender
         material (None: the default one), a splat.SplatSet (a terrain's blended layers) or a
-        lightbake.BakedMaterial (a material with baked light)."""
+        lightbake.BakedMaterial (a material with baked light) or a vertexlight.LitMaterial (with baked vertex light)."""
         if uid in self.mat_done:
             return self.mat_done[uid]
         pan = offset_id = None
@@ -488,6 +489,8 @@ class Syncer:
             name = mat.name
         elif isinstance(mat, lightbake.BakedMaterial):
             type_name, members, digest, name = self._baked_members(mat)
+        elif isinstance(mat, vertexlight.LitMaterial):
+            type_name, members, digest, name = self._vertex_members(mat)
         else:
             info = convert.material_info(mat)
             name = info.name
@@ -626,10 +629,49 @@ class Syncer:
                     self._tex_tag_of(light), ao and self._tex_tag_of(ao), round(gain, 6))
         return type_name, members, digest, f"{info.name} (baked light)"
 
+    def _vertex_members(self, lit: "vertexlight.LitMaterial"):
+        """PBS_VertexColorMetallic (or _Specular, for baked light only) members for a material with baked vertex light:
+        emission = its own texture x its colour x Strength x the vertex colours (the light); plus a digest and the
+        slot name."""
+        info = convert.material_info(lit.mat)
+        tex = self.texture(info.image, info.point_filter) if info.image else None
+        tint = [lit.gain * (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4) for c in info.color[:3]]
+        members = {"AlbedoColor": colorx(*info.color), "AlbedoTexture": ref(tex),
+                   "Smoothness": f(0.0), "Metallic": f(0.0),
+                   "EmissiveColor": colorx(*tint, profile="Linear"), "EmissiveMap": ref(tex),
+                   "VertexColorTarget": enum("Emissive", "ColorTarget"),
+                   "VertexColorInterpolationSpace": enum("Linear", "ColorProfile"),
+                   "AlphaHandling": enum("AlphaClip" if info.alpha_clip else "Opaque", "AlphaHandling"),
+                   "AlphaClip": f(0.5)}
+        type_name = "PBS_VertexColorMetallic"
+        if lit.only:  # nothing but the baked light: no diffuse and no specular for real lights to show on
+            type_name = "PBS_VertexColorSpecular"
+            for k in ("Smoothness", "Metallic"):
+                del members[k]
+            members["AlbedoColor"] = colorx(0.0, 0.0, 0.0, info.color[3])
+            members["SpecularColor"] = colorx(0.0, 0.0, 0.0, 0.0)
+        digest = _h(type_name, info.color, info.alpha_clip, tex and self._tex_tag_of(tex), [round(c, 6) for c in tint])
+        return type_name, members, digest, f"{info.name} (baked light)"
+
+    def _vertex_lit(self, mat, obj, mat_uids, only=False):
+        """The vertex-light version of a material on an object (the material itself if it has none), sent or
+        updated in place. only: the version that ignores real lights."""
+        uid = vertexlight.light(obj)
+        if uid is None or not lightbake.material_bakes(mat):
+            return mat
+        key = (mat, "vertex", uid, only)
+        if key not in self.baked:
+            lit = self.baked[key] = vertexlight.LitMaterial(mat, uid, vertexlight.strength(obj), only)
+            mat_uids[lit] = vertexlight.uid_for(mat_uids.get(mat, "default"), lit)
+            self.material(lit, mat_uids[lit])
+        return self.baked[key]
+
     def _baked(self, mat, obj, mat_uids, only=False):
         """The baked-light version of a material on an object (the material itself if it has none), sent or updated
         in place. only: the version that ignores real lights."""
         found = lightbake.images(obj, mat)
+        if found is None and lightbake.images(obj) is None:
+            return self._vertex_lit(mat, obj, mat_uids, only)
         if found is None or not lightbake.material_bakes(mat):
             return mat
         key = (mat, found[0]["rb_light_uid"], found[1] is not None, only)
@@ -906,12 +948,17 @@ class Syncer:
             settings.append([self.mat_digest.get(mat_uids.get(convert.slot_material(s), "default"))
                              for s in obj.material_slots])
         baked = not collision_only and lightbake.images(obj) is not None
-        if baked:  # before the reuse check: their materials follow edits to the originals even when nothing is rebuilt
-            for m in {convert.slot_material(s) for s in obj.material_slots}:
-                maps = lightbake.images(obj, m)
+        # light in the vertex colours instead (a light map wins when there are both)
+        vlit = not collision_only and not baked and obj.type == "MESH" and vertexlight.light(obj) is not None
+        if baked or vlit:  # before the reuse check: their materials follow edits to the originals even when nothing is rebuilt
+            for m in {convert.slot_material(s) for s in obj.material_slots} or {None}:
+                maps = lightbake.images(obj, m) if baked else vlit
                 for only in (False, True) if maps else ():
-                    bm = lightbake.BakedMaterial(m, *maps, only=only)
-                    u = lightbake.uid_for(mat_uids.get(m, "default"), bm)
+                    if baked:
+                        u = lightbake.uid_for(mat_uids.get(m, "default"), lightbake.BakedMaterial(m, *maps, only=only))
+                    else:
+                        u = vertexlight.uid_for(mat_uids.get(m, "default"),
+                                                vertexlight.LitMaterial(m, vertexlight.light(obj), 1.0, only))
                     if u in self.materials:  # in the world; whether something still uses it shows below
                         was_used = f"rb:mat:{u}" in self.used
                         self._baked(m, obj, mat_uids, only)
@@ -952,9 +999,10 @@ class Syncer:
 
         arrays = None
         if obj.type in ("MESH", "CURVE", "SURFACE", "META", "FONT"):
-            arrays = convert.mesh_arrays(obj, depsgraph, blendshapes=weights is not None, lightmap=baked)
-        if baked and arrays is not None:
-            arrays.tri_mat = lightbake.mark_baked_only(obj, arrays, self.avatar_lamps)
+            arrays = convert.mesh_arrays(obj, depsgraph, blendshapes=weights is not None, lightmap=baked,
+                                         light_slots=vertexlight.light_slots(obj) if vlit else None)
+        if (baked or vlit) and arrays is not None:
+            arrays.tri_mat = lightbake.mark_baked_only(obj, arrays, self.avatar_lamps, vertex=vlit)
         kind = "mesh" if collision_only else str(convert.setting(obj, "reso_collider", "none")).lower()
         chunked = arrays is not None and chunk > 0
         # blended surface layers: top faces of each chunk get a splat material (marked SPLAT in tri_mat), steep faces
@@ -971,7 +1019,7 @@ class Syncer:
         data = convert.pack(arrays) if arrays is not None and not chunked else None
         if arrays is None or not arrays.shapes:
             weights = None  # no blendshapes after all (e.g. a modifier changes the topology): baked
-        baked_uids = mat_uids if baked else None
+        baked_uids = mat_uids if baked or vlit else None
         mats = self._mats(obj, data, blends.get(""), baked_uids)
         mesh_tag = f"rb:mesh:{data.digest[:16]}" if data else None
         box = self._box(obj) if kind == "box" else None
@@ -1098,7 +1146,7 @@ class Syncer:
                 float(convert.setting(obj, "reso_chunk", 0.0) or 0.0), int(convert.setting(obj, "reso_lod", 0) or 0),
                 round(float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0), 6),
                 [m.name if m else "" for m in map(convert.slot_material, obj.material_slots)], scat,
-                lightbake.settings_key(obj), splat.settings_key(obj)]
+                lightbake.settings_key(obj), vertexlight.settings_key(obj), splat.settings_key(obj)]
 
     @staticmethod
     def _world_matches(slot, entry):
