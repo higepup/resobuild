@@ -24,6 +24,7 @@ C = Matrix(((-1, 0, 0), (0, 0, 1), (0, -1, 0))).to_4x4()
 C_INV = C.transposed()
 
 LIGHTMAP_UV = "RB Lightmap"  # UV map of baked light (lightbake.py), sent as the second UV channel
+LIGHT_COLORS = "RB Light"    # colour attribute of baked vertex light (vertexlight.py), never sent as the user's colours
 
 
 def setting(idblock, name: str, default):
@@ -168,7 +169,8 @@ def base_uv_layer(me):
     return next((u for u in me.uv_layers if u.name != LIGHTMAP_UV), None)
 
 
-def mesh_arrays(obj, depsgraph, blendshapes: bool = False, lightmap: bool = False) -> MeshArrays | None:
+def mesh_arrays(obj, depsgraph, blendshapes: bool = False, lightmap: bool = False,
+                light_slots=None) -> MeshArrays | None:
     """Evaluated mesh (modifiers applied) in object space. Vertices are split wherever the corner normal,
     UV or colour differs, so flat shading and UV seams come out as in Blender.
 
@@ -177,18 +179,30 @@ def mesh_arrays(obj, depsgraph, blendshapes: bool = False, lightmap: bool = Fals
     Otherwise, or when a modifier changes the topology with a shape, shape keys are baked in at their current
     values.
 
-    With ``lightmap``, the lightmap UV map comes along as the second UV channel."""
+    With ``lightmap``, the lightmap UV map comes along as the second UV channel.
+
+    With ``light_slots`` (material slot indices), faces of those slots get the baked vertex light (LIGHT_COLORS,
+    linear) as their colours; the others keep the user's colours (white without them)."""
     keys = shape_keys(obj) if blendshapes else []
     if keys:
         with _keys_at_zero(obj, keys):
             deltas = _shape_deltas(obj, keys)
             if deltas is not None:
-                return _mesh_arrays(obj, bpy.context.evaluated_depsgraph_get(), [kb.name for kb in keys], deltas, lightmap)
+                return _mesh_arrays(obj, bpy.context.evaluated_depsgraph_get(), [kb.name for kb in keys], deltas,
+                                    lightmap, light_slots)
         depsgraph = bpy.context.evaluated_depsgraph_get()
-    return _mesh_arrays(obj, depsgraph, [], [], lightmap)
+    return _mesh_arrays(obj, depsgraph, [], [], lightmap, light_slots)
 
 
-def _mesh_arrays(obj, depsgraph, names, deltas, lightmap=False):
+def _colours(me, ca, nl, loop_vert, prop):
+    """(corners, 4) colours of a colour attribute."""
+    c = np.empty((nl if ca.domain == "CORNER" else len(me.vertices)) * 4, np.float32)
+    ca.data.foreach_get(prop, c)
+    c = c.reshape(-1, 4)
+    return c if ca.domain == "CORNER" else c[loop_vert]
+
+
+def _mesh_arrays(obj, depsgraph, names, deltas, lightmap=False, light_slots=None):
     eval_obj = obj.evaluated_get(depsgraph)
     me = eval_obj.to_mesh()
     try:
@@ -218,13 +232,23 @@ def _mesh_arrays(obj, depsgraph, names, deltas, lightmap=False):
             cols.append(uv.reshape(-1, 2))
 
         ca = me.color_attributes.active_color
-        has_col = ca is not None
+        if ca is not None and ca.name == LIGHT_COLORS:
+            ca = None
+        light = me.color_attributes.get(LIGHT_COLORS) if light_slots is not None else None
+        has_col = ca is not None or light is not None
         if has_col:
-            n = nl if ca.domain == "CORNER" else nv
-            c = np.empty(n * 4, np.float32)
-            ca.data.foreach_get("color_srgb", c)
-            c = c.reshape(-1, 4)
-            cols.append(c if ca.domain == "CORNER" else c[loop_vert])
+            c = _colours(me, ca, nl, loop_vert, "color_srgb") if ca is not None else np.ones((nl, 4), np.float32)
+            if light is not None:  # the light wins on faces that show it
+                mi = np.empty(len(me.polygons), np.int32)
+                me.polygons.foreach_get("material_index", mi)
+                start = np.empty(len(me.polygons), np.int32)
+                me.polygons.foreach_get("loop_start", start)
+                corner_mat = np.repeat(mi, np.diff(np.r_[start, nl]))
+                # past the slots: no material, which shows it too
+                on = np.isin(corner_mat, list(light_slots)) | (corner_mat >= len(me.materials))
+                c[on, :3] = _colours(me, light, nl, loop_vert, "color")[on, :3]
+                c[on, 3] = 1.0
+            cols.append(c)
 
         shapes = names if deltas and len(deltas[0]) == nl else []
         if shapes:

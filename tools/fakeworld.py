@@ -24,6 +24,8 @@ MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "PreferredFormat",
            # PBS_MultiUV_Metallic (baked light)
            "AlbedoUV", "EmissiveColor", "EmissiveMap", "EmissionMapUV", "OcclusionMap", "OcclusionMapUV", "AlphaHandling",
            "AlphaClip", "SpecularColor",
+           # PBS_VertexColorMetallic (baked vertex light)
+           "VertexColorTarget", "VertexColorInterpolationSpace",
            # Light
            "LightType", "Intensity", "Color", "Range", "SpotAngle", "ShadowType",
            # Panner2D (scrolling textures)
@@ -39,6 +41,7 @@ class FakeWorld:
         self.ids = itertools.count(1)
         self.fail_next_batch = False
         self.imports = []  # every import message (header only), in order
+        self.payloads = []  # and its binary payload (None without one)
         self.failing = set()  # file contents (sha256, 16 hex characters) Resonite fails to convert
 
     def loaded_variant(self, meta):
@@ -167,6 +170,7 @@ class FakeLink(rlink.Link):
 
     def pipeline(self, items, window=16):
         WORLD.imports.extend(msg for msg, _ in items)
+        WORLD.payloads.extend(p for _, p in items)
         out = []
         for msg, _ in items:
             if "filePath" in msg:
