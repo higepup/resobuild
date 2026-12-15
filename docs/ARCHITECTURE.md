@@ -104,6 +104,9 @@ excluded from the view layer.
 
 **`lightlayout`**: lightmap UVs in the textures' own layout (pure numpy).
 
+**`vertexlight`**: baked light in the meshes' vertex colours (the Vertex Colours layout). See
+[Baked lighting](#baked-lighting).
+
 **`lamps`**: Blender lamps as Resonite lights. See [Lamps](#lamps).
 
 **`viz`**: visualisation. Per-layer snapshots from each Generate, thumbnails, and the GPU terrain overlay with a
@@ -129,8 +132,8 @@ the overlay and auto-sync.
 | Ground plane for chunks | object X/Y | Resonite X/Z |
 
 Checked in-world with an asymmetric test texture and single-sided faces. Positions and normals are converted
-with the same mapping. Vertex colours are sent as sRGB floats, material colours are converted from linear to
-sRGB, and tangents are not sent. Each object's transform is sent relative to its parent's slot; meshes stay in
+with the same mapping. Vertex colours are sent as sRGB floats (baked vertex light: linear), material colours are
+converted from linear to sRGB, and tangents are not sent. Each object's transform is sent relative to its parent's slot; meshes stay in
 object space, so chunk sizes are in object units.
 
 ## The sync model
@@ -274,6 +277,38 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
   follows the first textured one on its object. Maps up to 1024 go uncompressed with DirectLoad, larger ones compressed.
 - Unlit, transparent and scrolling materials keep their normal component (`PBS_MultiUV_Metallic` has no transparent
   mode). Terrain, scatter, water and instanced scatter sources show no baked light.
+- **Vertex Colours** (`VERTEX` in code, `vertexlight`) keeps the light in the mesh instead of a map. Light maps hold
+  texture colour x light, so they must be as fine as the texture, which is what costs video memory. Resonite's
+  `PBS_VertexColorMetallic` with `VertexColorTarget` Emissive multiplies its emission by the vertex colours, so sync
+  sets `EmissiveMap` to the material's own albedo texture (no new texture), `EmissiveColor` to its tint (linear) x
+  **Strength**, and the vertex colours to the light. No light textures and no lightmap UVs; the mesh gets a colour per
+  vertex (16 bytes each over the link, 8 on the GPU). Use it for props and finely meshed objects. Light only changes
+  at corners, so big flat walls with few vertices show it coarsely: the bake warns about objects with a quarter of
+  their surface in faces over 2 m across, and suggests subdividing them. It doesn't subdivide by itself.
+  - **The bake** writes a corner colour attribute `RB Light` (float, linear, not clamped) with Cycles' bake to colour
+    attributes, through the modifiers: diffuse direct + indirect light without colour, Live lamps in two passes, the
+    sun and sky only when asked for, hidden objects and `*_col` casting no shadows, `convert.measuring_shapes` on;
+    the same bake scene as the light maps. Each corner is one sample point, so it takes 4x the group's samples and
+    isn't denoised; corners of one vertex with one normal are averaged, so smooth surfaces have no seams. A glowing
+    material's own glow is added as glow / its colour, as sync multiplies the colour back. The user's active and
+    render colour attributes stay as they were.
+  - **No occlusion.** There is no second UV channel for an occlusion map, so it is left out: the light is all the
+    bake gives. Resonite's ambient light still reaches corners.
+  - **Colour space.** Meshes imported over ResoniteLink are in the Linear colour profile, and Resonite uploads their
+    colours unconverted as half floats, so the light reaches the shader linear and may go above 1. There is no peak
+    to divide by. `VertexColorInterpolationSpace` is set to Linear too.
+  - **Storage.** The object holds the bake's ID (`rb_vlight_uid`), a hash of the light, what it was baked for
+    (`rb_vlight_set`: set, object count, corner count) and the live lamps; `Object.reso_vlight_strength` is
+    **Strength**, kept the same on every object of the bake. A re-bake keeps ID and Strength, so the materials update
+    in place; the meshes are sent again. Objects sharing a mesh get their own copies.
+  - **Sync** sends one `vertexlight.LitMaterial` per material and bake, updated before the reuse check like the light
+    map's. On faces of materials that show baked light the light replaces the vertex colours; faces of unlit,
+    transparent and scrolling materials keep the user's colours (white without them), as `UnlitMaterial` shows vertex
+    colours. A light map wins over vertex light on an object that has both. Faces that an Avatars and Props lamp would
+    light twice get `PBS_VertexColorSpecular` with black albedo and specular.
+  - **Switching layouts.** A Vertex Colours bake drops the objects' light maps (their UVs stay); a light map bake drops
+    the vertex light. Their materials have other IDs (`v`/`n` instead of `l`/`m`), so the old ones are replaced and
+    collected. The group shows "bake again" while the objects don't have its layout's light.
 
 ### Lamps
 
