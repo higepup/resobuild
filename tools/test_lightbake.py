@@ -378,6 +378,15 @@ check("at most twice per session", tries == sync.RETRIES == sync._unloaded[key][
 WORLD.failing.clear()
 sync.RETRY_AFTER = 120.0
 
+# large light maps: BC1, half of BC7 (the test's maps are 1024, so the threshold comes down to them)
+sync.BC7_BELOW = 1024
+stats, _ = run()
+big = maps()["EmissiveMap"]
+check("light maps from sync.BC7_BELOW up: no format asked, so BC1; DirectLoad off", big and all(
+    "PreferredFormat" not in m and not m["Uncompressed"]["value"] and not m["DirectLoad"]["value"]
+    and t.endswith((":PZ", ":B")) for t, (m, _) in big.items()) and stats.get("textures imported") == len(big), (stats, big))
+sync.BC7_BELOW = 2048
+
 resobuild.unregister()
 resobuild.register()
 resobuild.unregister()

@@ -129,8 +129,9 @@ def suggestions(report, names=None) -> list[Suggestion]:
 
 def _map_vram(size: int, occlusion: bool = False) -> int:
     """A baked map as sync sends it (see Syncer._baked_members): uncompressed up to sync.RAW_MAPS, else light as BC7
-    (1 byte per pixel) and occlusion as BC1 (opaque: half a byte)."""
-    return int(size * size * (4 if size <= sync.RAW_MAPS else 0.5 if occlusion else 1) * MIPMAPS)
+    (1 byte per pixel) below sync.BC7_BELOW, and larger light maps and all occlusion as BC1 (opaque: half a byte)."""
+    half = occlusion or size >= sync.BC7_BELOW
+    return int(size * size * (4 if size <= sync.RAW_MAPS else 0.5 if half else 1) * MIPMAPS)
 
 
 BUTTONS = {"LINEAR": "Set to Linear", "SHRINK": "Shrink", "SHARE": "Bake Shared", "ONE_FILTER": "Use Linear", "NO_AO": "Remove", "DECIMATE": "Decimate",

@@ -281,11 +281,12 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
 - The baked maps are filtered like the material's own texture (Closest -> Point) unless the bake's **Filter** says
   otherwise; a material without a texture
   follows the first textured one on its object.
-- **Formats.** Light maps go compressed as BC7 (`PreferredFormat`, 1 byte per pixel), occlusion compressed in the
-  format Resonite picks: BC1 (half a byte), as the maps are opaque. Both with DirectLoad off, which would ignore the
-  format. BC7 costs as much as BC3, twice BC1, but keeps dark gradients smooth where BC1 bands. A 2048 light map with
-  occlusion now takes 5.6 + 0.7 MB (before: 2.8 + 2.8 MB, both BC1), a 1024 one 1.4 + 0.17 MB (before: 5.6 + 5.6 MB,
-  uncompressed). Maps up to 256 (`sync.RAW_MAPS`) still go uncompressed with DirectLoad: a 256 map then takes 0.35 MB
+- **Formats.** Light maps below 2048 (`sync.BC7_BELOW`) go compressed as BC7 (`PreferredFormat`, 1 byte per pixel);
+  larger light maps and all occlusion compressed in the format Resonite picks: BC1 (half a byte), as the maps are
+  opaque. All with DirectLoad off, which would ignore the format. BC7 costs as much as BC3, twice BC1, but keeps dark
+  gradients smooth where BC1 bands; on the large maps, which take most of the memory, the saving wins. A 2048 light
+  map with occlusion now takes 2.8 + 0.7 MB (before: 2.8 + 2.8 MB, both BC1), a 1024 one 1.4 + 0.17 MB (before:
+  5.6 + 5.6 MB, uncompressed). Maps up to 256 (`sync.RAW_MAPS`) still go uncompressed with DirectLoad: a 256 map then takes 0.35 MB
   instead of 0.09 MB, and it can't fail to load (see [Content addressing](#content-addressing-and-garbage-collection)).
   Occlusion stays BC1 rather than the one-channel BC4 (same size): the shader reads it as sRGB, and whether the
   renderer decodes a BC4 texture as sRGB isn't in Resonite's managed code, so it couldn't be checked.

@@ -55,6 +55,7 @@ MANAGED = ("MeshRenderer", "SkinnedMeshRenderer", "MeshCollider", "BoxCollider",
 LOD_SCREEN = (0.3, 0.1)  # screen-height fractions where LOD0 -> LOD1 and LOD1 -> LOD2 switch
 RAW_MAPS = 256           # baked maps up to this size go uncompressed with DirectLoad (see _baked_members)
 FORMATS = {"BC7_LZMA": "7"}  # PreferredFormat values sync asks for, and their letter in the texture tag
+BC7_BELOW = 2048         # light maps smaller than this go BC7; from this size BC1, half the memory (see _baked_members)
 RETRY_AFTER = 120.0      # seconds a converted texture may take to load before it is imported again (see texture_file)
 RETRIES = 2              # imports again per texture and Blender session
 EPS = 1e-5
@@ -610,8 +611,10 @@ class Syncer:
             return self.texture_file(lightbake.image_file(img), img.name, point=bm.point, clamp=small, compress=not small,
                                      fmt=fmt)
 
-        # light as BC7: as small as BC3 and much finer than BC1 on dark gradients. Occlusion is blurry grey: BC1
-        light, ao = baked(bm.light, "BC7_LZMA"), baked(bm.ao) if bm.ao else None
+        # light as BC7: as small as BC3 and much finer than BC1 on dark gradients. Large maps as BC1 (what Resonite
+        # picks for opaque pixels): a 2048 map takes 2.8 MB instead of 5.6, with some banding. Occlusion is blurry grey: BC1
+        fmt = "BC7_LZMA" if bm.light.size[0] < BC7_BELOW else None
+        light, ao = baked(bm.light, fmt), baked(bm.ao) if bm.ao else None
         gain = lightbake.emission_gain(bm.light)
         members = {"AlbedoColor": colorx(*info.color), "AlbedoTexture": ref(tex), "AlbedoUV": i32(0),
                    "Smoothness": f(0.0), "Metallic": f(0.0),
