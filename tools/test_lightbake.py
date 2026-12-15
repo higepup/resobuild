@@ -174,6 +174,9 @@ check("temporary data is gone", not [d for c in (bpy.data.objects, bpy.data.mate
 check("selection is kept", set(bpy.context.selected_objects) == set(objs))
 check("existing lightmap UVs are kept", np.array_equal(uvs, lightbake._read_uv(room.data.uv_layers[lightbake.UV_NAME])))
 check("every object has the map", all(o.reso_lightmap == img and o.reso_lightmap_ao for o in objs))
+check("occlusion has half the light map's size", tuple(room.reso_lightmap_ao.size) == (128, 128)
+      and lightbake.occlusion_size(256) == 128 and lightbake.occlusion_size(64) == 64 and lightbake.occlusion_size(8) == 8,
+      tuple(room.reso_lightmap_ao.size))
 face = {round(p.normal.z): p.index for p in room.data.polygons}
 floor, ceiling = texel(room, img, face[1]), texel(room, img, face[-1])
 check("the lamp lights the room, sun and colliders don't", 0.03 < floor.mean() < 1 and ceiling.mean() > floor.mean(),
@@ -202,6 +205,25 @@ check("meshes have two UV channels", heads.count("'uvChannelDimensions': [2, 2]"
 used = {e["targetId"] for _, c in comps("MeshRenderer") for e in c["members"]["Materials"]["elements"]}
 ids = {i for i, _ in comps("PBS_MultiUV_Metallic")}
 check("renderers use the baked materials", ids <= used)
+
+
+def maps():
+    """(tag, StaticTexture2D members, its Texture2DAssetMetadata or None) of the baked maps, by member."""
+    out = {}
+    for _, c in comps("PBS_MultiUV_Metallic"):
+        for k in ("EmissiveMap", "OcclusionMap"):
+            tid = c["members"][k]["targetId"]
+            if tid:
+                slot = WORLD.slots[WORLD.comps[tid]["slot"]]
+                meta = [WORLD.comps[x] for x in slot["components"] if WORLD.comps[x]["type"].endswith("Texture2DAssetMetadata")]
+                out.setdefault(k, {})[slot["tag"]] = (WORLD.comps[tid]["members"], meta[0] if meta else None)
+    return out
+
+
+small = maps()
+check("maps up to 256 go uncompressed with DirectLoad, without a format or a watcher", all(
+    m["Uncompressed"]["value"] and m["DirectLoad"]["value"] and "PreferredFormat" not in m and meta is None
+    and tag.endswith((":PC", ":BC")) for v in small.values() for tag, (m, meta) in v.items()), small)
 
 
 
@@ -292,6 +314,69 @@ img3 = lightbake.bake(bpy.context, [room, twin], 256, 32)
 c = texel(room, img3, face[-1])
 t = texel(twin, img3, top)
 check("a glowing material lights others and glows itself", c[2] > 0.01 and c[0] < c[2] * 0.2 and 0.95 < t[2] <= 1.01, (c, t))
+
+# ------------------------------------------------------------------------------------------ larger maps: formats
+WORLD.imports.clear()
+sync.RAW_MAPS = 1024  # as sync sent maps up to 1024 before
+img4 = lightbake.bake(bpy.context, [room, twin], 1024, 4)
+check("a 1024 map has occlusion at 512", tuple(img4.size) == (1024, 1024)
+      and tuple(room.reso_lightmap_ao.size) == (512, 512), (tuple(img4.size), tuple(room.reso_lightmap_ao.size)))
+run()
+old = {t for v in maps().values() for t in v}
+check("(as sent before: uncompressed)", len(old) == 4 and all(t.endswith("C") for t in old), old)
+sync.RAW_MAPS = 256
+stats, notes = run()
+got = maps()
+light, occl = got["EmissiveMap"], got["OcclusionMap"]
+check("the format is in the tag, so a world from before gets the maps again", not old & (set(light) | set(occl))
+      and stats.get("textures imported") == 4 and not stats.get("textures fixed") and not notes, (stats, notes))
+check("light maps: BC7, DirectLoad off", all(
+    m["PreferredFormat"]["value"] == "BC7_LZMA" and m["PreferredFormat"]["$type"] == "enum?" and not m["Uncompressed"]["value"]
+    and not m["DirectLoad"]["value"] and t.endswith(("PZ7", "B7")) for t, (m, _) in light.items()), light)
+check("Closest and Linear materials each get theirs", sorted(t.split(":")[-1] for t in light) == ["B7", "PZ7"], list(light))
+check("occlusion: compressed, Resonite picks the format", all(
+    "PreferredFormat" not in m and not m["Uncompressed"]["value"] and not m["DirectLoad"]["value"]
+    and t.endswith((":PZ", ":B")) for t, (m, _) in occl.items()), occl)
+check("every converted map has a Texture2DAssetMetadata pointing at it", all(
+    meta is not None and WORLD.comps[meta["members"]["Texture"]["targetId"]]["members"] is m
+    for v in got.values() for m, meta in v.values()))
+stats, _ = run()
+check("a resync changes nothing and keeps DirectLoad off", not {"textures imported", "textures fixed", "textures retried",
+                                                                "materials changed"} & set(stats)
+      and not any(m["DirectLoad"]["value"] for v in maps().values() for m, _ in v.values()), stats)
+
+# a converted map that doesn't load is imported again, as other bytes, after a while
+tag, (members, meta) = next((t, v) for t, v in light.items() if t.endswith("PZ7"))
+url, fhash = members["URL"]["value"], tag.split(":")[2]
+WORLD.failing.add(url.rsplit("/", 1)[-1])
+check("(the fake world's URL is the file's content)", url.endswith(fhash))
+sync.RETRY_AFTER = 1000
+stats, _ = run()
+key = (URL, tag)
+check("not loaded yet: noted, not imported again", not stats.get("textures retried") and key in sync._unloaded, stats)
+sync._unloaded[key][0] -= 1001
+WORLD.imports.clear()
+stats, notes = run()
+copy = WORLD.imports[-1]["filePath"] if WORLD.imports else ""
+check("after a while it is imported again", stats.get("textures retried") == 1 and len(WORLD.imports) == 1
+      and any("importing it again" in n for n in notes), (stats, notes))
+check("as a file with other bytes", copy and open(copy, "rb").read() != open(lightbake.image_file(room.reso_lightmap), "rb").read())
+again = bpy.data.images.load(copy)
+check("that shows the same pixels", np.array_equal(lightbake._pixels(again), lightbake._pixels(room.reso_lightmap)))
+bpy.data.images.remove(again)
+now = maps()["EmissiveMap"]
+check("same texture slot and tag, new URL", tag in now and now[tag][0]["URL"]["value"] != url
+      and now[tag][0] is members)
+stats, _ = run()
+check("once it loads, nothing more", not stats.get("textures retried") and key not in sync._unloaded, stats)
+tries = 0
+for k in range(5):  # it keeps failing
+    WORLD.failing.add(members["URL"]["value"].rsplit("/", 1)[-1])
+    tries += run()[0].get("textures retried", 0)
+    sync._unloaded[key][0] -= 1e6
+check("at most twice per session", tries == sync.RETRIES == sync._unloaded[key][1] == 2, (tries, sync._unloaded.get(key)))
+WORLD.failing.clear()
+sync.RETRY_AFTER = 120.0
 
 resobuild.unregister()
 resobuild.register()

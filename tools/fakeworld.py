@@ -2,7 +2,11 @@
 
 It implements just the ResoniteLink operations sync uses, so tests check sync's choices, not Resonite itself.
 Importing it replaces sync's Link with FakeLink; the world is the module's WORLD.
+
+Texture imports get a URL from the file's content, like Resonite's local asset store. A converted texture (DirectLoad
+off) whose file content is in WORLD.failing doesn't load: its Texture2DAssetMetadata shows no ActualLoadedVariant.
 """
+import hashlib
 import itertools
 import os
 import sys
@@ -11,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from resobuild import link as rlink, sync  # noqa: E402
 
 # ------------------------------------------------------------------------------------------ fake world
-MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
+MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "PreferredFormat", "WrapModeU", "WrapModeV", "TintColor", "BlendMode", "Texture",
            "AlbedoColor", "Smoothness", "Metallic", "AlbedoTexture", "AlphaCutoff", "Mesh", "Materials", "LODs",
            "Type", "CharacterCollider", "Size", "Offset", "BlendShapeWeights",
            # PBS_ColorSplatMetallic (blended surface layers)
@@ -35,6 +39,19 @@ class FakeWorld:
         self.ids = itertools.count(1)
         self.fail_next_batch = False
         self.imports = []  # every import message (header only), in order
+        self.failing = set()  # file contents (sha256, 16 hex characters) Resonite fails to convert
+
+    def loaded_variant(self, meta):
+        """ActualLoadedVariant of a Texture2DAssetMetadata: what its texture loaded, None when it didn't."""
+        tex = self.comps.get((meta["members"].get("Texture") or {}).get("targetId"))
+        if tex is None or not tex["members"].get("URL", {}).get("value"):
+            return None
+        m = tex["members"]
+        if (m.get("DirectLoad") or {}).get("value"):
+            return "original"
+        if m["URL"]["value"].rsplit("/", 1)[-1] in self.failing:
+            return None
+        return (m.get("PreferredFormat") or {}).get("value") or "default"
 
     def node(self, sid, depth, comps):
         s = self.slots[sid]
@@ -44,6 +61,10 @@ class FakeWorld:
             if k in s:
                 out[k] = {"value": s[k]}
         if comps:
+            for c in s["components"]:
+                if self.comps[c]["type"].endswith("Texture2DAssetMetadata"):
+                    self.comps[c]["members"]["ActualLoadedVariant"] = {"$type": "string",
+                                                                       "value": self.loaded_variant(self.comps[c])}
             out["components"] = [{"id": c, "componentType": self.comps[c]["type"],
                                   "members": self.comps[c]["members"]} for c in s["components"]]
         out["children"] = [self.node(c, depth - 1, comps) for c in s["children"]] if depth != 0 else None
@@ -146,7 +167,14 @@ class FakeLink(rlink.Link):
 
     def pipeline(self, items, window=16):
         WORLD.imports.extend(msg for msg, _ in items)
-        return [{"success": True, "assetURL": f"local://fake/{next(WORLD.ids)}"} for _ in items]
+        out = []
+        for msg, _ in items:
+            if "filePath" in msg:
+                with open(msg["filePath"], "rb") as fh:
+                    out.append({"success": True, "assetURL": f"local://fake/{hashlib.sha256(fh.read()).hexdigest()[:16]}"})
+            else:
+                out.append({"success": True, "assetURL": f"local://fake/{next(WORLD.ids)}"})
+        return out
 
     def component_members(self, type_name):
         return MEMBERS
