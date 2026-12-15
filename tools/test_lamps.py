@@ -195,7 +195,10 @@ top = next(p.index for p in house.data.polygons if p.normal.z < -0.9 and abs(p.c
 
 lamp.data.energy = 15
 lamp.data.reso_light_mode = "AVATARS"
+lightbake.AO_MIN = 4  # small maps here: let occlusion halve them too
 full = lightbake.bake(bpy.context, [house], 256, 64, layout="TEXTURE")
+check("occlusion at half the size", house.reso_lightmap_ao.size[0] * 2 == full.size[0],
+      (house.reso_lightmap_ao.size[0], full.size[0]))
 check("the texture layout bakes", full.size[0] == lightbake.texture_size(house) and value(house, full, top) > 0.12,
       (full.size[0], value(house, full, top)))
 bright = value(house, full, top)
@@ -273,6 +276,8 @@ uv2 = lightbake._read_uv(two.data.uv_layers[lightbake.UV_NAME])
 check("without copies its layout is the texture's", np.allclose(uv2[:4], SQ, atol=1e-6), uv2[:4])
 check("objects share the map of a shared material", also.reso_lightmaps[0].light == maps["B"].light)
 check("the maps are lit", all(lightbake._pixels(i.light)[..., :3].max() > 0.2 for i in maps.values()))
+check("each occlusion map has half its light map's size", all(i.ao.size[0] * 2 == i.light.size[0] for i in maps.values()),
+      [(i.light.size[0], i.ao.size[0]) for i in maps.values()])
 stats, notes = run()
 def emissive():
     return {WORLD.slots[c["slot"]]["name"]: c["members"] for c in comps("PBS_MultiUV_Metallic")}
