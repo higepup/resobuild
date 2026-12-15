@@ -264,6 +264,7 @@ check("and the group is baked again", states() == "OK")
 stats, _ = run()
 check("the lamp becomes a light", len(comps("Light")) == 1)
 lamp.data.reso_light_mode = "AVATARS"
+lamp.data.reso_light_range = 5  # it is 2 m above the box; the default 1 m wouldn't reach it
 stats, notes = run()
 spec = comps("PBS_VertexColorSpecular")
 check("faces an avatar lamp would light twice get baked light only", len(spec) >= 1 and all(
