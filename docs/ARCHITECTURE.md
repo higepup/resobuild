@@ -530,9 +530,10 @@ meshes, materials and textures they point at elsewhere (in `Assets`) are read in
 - **Images.** A shape whose first material has a `StaticTexture2D` (`Texture`, `AlbedoTexture`, ...) is textured with
   the picture when it is found on disk (`worldview.Images`): `local://<machine>/<file>` is `<data>/Assets/<file>`;
   `resdb:///<sha256>.<ext>` names the file by its content, and Resonite keeps downloads under other names (GUIDs in
-  its cache, local names in `Assets`) with the index in its own database, so files with that extension are hashed. The
-  hashes are kept by path, size and time in `resobuild_resonite_images.json` in the temp folder; the first fetch that
-  needs them takes time (about 1 s for 320 MB of cached WebP, a minute for 2.8 GB of `Assets`). The folders are add-on
+  its cache, local names in `Assets`) with the index in its own database, so files are found by hashing them. The
+  hashes are kept by path, size and time in `resobuild_resonite_images.json` in the temp folder; only files with the
+  URL's extension are hashed, and the first fetch that needs them takes a while (in one install: 28 s for its
+  2,500 PNG files in `Assets`; 1.4 s for the whole fetch after that). The folders are add-on
   preferences, empty for the default ones (`%USERPROFILE%/AppData/LocalLow/Yellow Dog Man Studios/Resonite` and
   `%TEMP%/Yellow Dog Man Studios/Resonite/Cache`). A picture that isn't found leaves a plain plane with the quad's
   size, so the aspect is right. Resonite's converted variants (its own compressed formats) aren't read.
