@@ -14,8 +14,9 @@ in the world still light the surface.
   the texture colour is baked at the full resolution, so textures stay sharp. By default only lamps and glowing
   materials are baked: the sun, sky and ambient light stay live in Resonite and aren't counted twice.
 - The results are packed PNG images on the objects (`reso_lightmap`, `reso_lightmap_ao`), so they are saved with the
-  .blend. Dim light is stored brighter to keep its shades: the image holds light / `rb_light_peak`, the material's
-  emission colour multiplies it back.
+  .blend. Occlusion is blurry by nature, so its map has half the light map's size (occlusion_size). Dim light is
+  stored brighter to keep its shades: the image holds light / `rb_light_peak`, the material's emission colour
+  multiplies it back.
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ UV_NAME = convert.LIGHTMAP_UV
 MAX_PEAK = 1.0        # brightest emission kept: white on screen. The 8-bit map then is as fine as the screen; a
 #                       higher peak makes dark areas grainy
 GAP = 4               # pixels between UV islands (2 in the half-resolution light pass)
+AO_MIN = 64           # occlusion maps are half the light map's size, but not smaller than this (or the light map)
 # modifiers that copy geometry together with its UVs: the copies would share one piece of the lightmap
 COPYING = {"MIRROR", "ARRAY", "SOLIDIFY", "SCREW", "BUILD", "REMESH", "NODES"}
 
@@ -140,6 +142,12 @@ def settings_key(obj):
              for i in getattr(obj, "reso_lightmaps", ())],
             [[material_bakes(m), convert.setting(m, "reso_light_react", "AUTO") if m else ""]
              for m in map(convert.slot_material, obj.material_slots)]]
+
+
+def occlusion_size(size: int) -> int:
+    """The size of the occlusion map that goes with a light map of `size`. Both read the lightmap UVs, so they
+    needn't match."""
+    return max(size // 2, min(size, AO_MIN))
 
 
 def emission_gain(light) -> float:
@@ -773,11 +781,14 @@ def bake(context, objs, size=2048, samples=128, sky=False, ao=True, ao_distance=
                 total = sum(s * s for s in sizes.values())
                 factor = 0.5 if layout == "PACKED" else next((x for x in (4, 2) if x * x * total <= 2048 ** 2), 1)
 
-                def smooth(kind, world, **kw):
+                def smooth(kind, world, half=False, **kw):
+                    """At the map's size (Packed: half of it), or with half at the occlusion map's size."""
                     out = {}
                     for k, (px, lit) in run(kind, factor, samples, world, **kw).items():
                         px = denoise(fill_gaps(px, lit))
-                        out[k] = shrink(px, lit, sizes[k]) if factor > 1 else px
+                        want = occlusion_size(sizes[k]) if half else sizes[k]
+                        out[k] = (shrink(px, lit, want) if len(px) > want
+                                  else upscale2(px) if half and len(px) < want else px)
                     return out
 
                 colour = run("colour", 1, 4, dark, type="EMIT")
@@ -796,7 +807,7 @@ def bake(context, objs, size=2048, samples=128, sky=False, ao=True, ao_distance=
                 if any(g for _, _, g in mats.values()):
                     glow = run("glow", 1, 4, dark, type="EMIT")
                     emit = {k: emit[k] + fill_gaps(*glow[k]) for k in keys}
-                occlusion = smooth("occlusion", dark, type="AO") if ao else {}
+                occlusion = smooth("occlusion", dark, half=True, type="AO") if ao else {}
             finally:
                 for o in live:
                     o.hide_render = False

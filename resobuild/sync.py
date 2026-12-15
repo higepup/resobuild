@@ -4,7 +4,8 @@ The world holds the sync state itself, in slot tags, so it survives Blender rest
 
   ResoBuild: <collection>          tag rb:root
     Assets                         tag rb:assets
-      Textures/<image>             tag rb:tex:<content hash>:<P|B>[C][Z]  StaticTexture2D
+      Textures/<image>             tag rb:tex:<content hash>:<P|B>[C][Z][7]  StaticTexture2D (and
+                                                                     Texture2DAssetMetadata when converted)
       Materials/<material>         tag rb:mat:<material uid>:<hash>  PBS_Metallic / UnlitMaterial /
                                                                      PBS_MultiUV_Metallic (baked light)
         Scroll                     tag rb:pan:<settings hash>        Panner2D driving its TextureOffset
@@ -51,6 +52,10 @@ from .reconnect import tag as _tag, val as _val
 
 MANAGED = ("MeshRenderer", "SkinnedMeshRenderer", "MeshCollider", "BoxCollider", "StaticMesh", "LODGroup")
 LOD_SCREEN = (0.3, 0.1)  # screen-height fractions where LOD0 -> LOD1 and LOD1 -> LOD2 switch
+RAW_MAPS = 256           # baked maps up to this size go uncompressed with DirectLoad (see _baked_members)
+FORMATS = {"BC7_LZMA": "7"}  # PreferredFormat values sync asks for, and their letter in the texture tag
+RETRY_AFTER = 120.0      # seconds a converted texture may take to load before it is imported again (see texture_file)
+RETRIES = 2              # imports again per texture and Blender session
 EPS = 1e-5
 
 
@@ -68,6 +73,10 @@ def _file_hash(path: str) -> str:
         with open(path, "rb") as fh:
             _file_hash_cache[key] = hashlib.sha256(fh.read()).hexdigest()[:16]
     return _file_hash_cache[key]
+
+
+# (ResoniteLink URL, texture tag) -> [when it was first seen not loaded or last imported again, imports again]
+_unloaded: dict[tuple[str, str], list] = {}
 
 
 def _short(type_name: str) -> str:
@@ -274,8 +283,11 @@ class Syncer:
         self.offset_resets: list[tuple[str, str]] = []  # (material component, type) whose texture stopped scrolling
         self.pending_meshes: list[tuple[convert.MeshData, dict]] = []
         self.pending_textures: list[tuple[str, dict]] = []
+        self.tex_slots: dict[str, dict] = {}   # texture tag -> its slot as loaded (or just made)
+        self.tex_checked: set[str] = set()     # converted textures whose loading this sync looked at
         self.stats = {k: 0 for k in ("created", "updated", "rebuilt", "removed", "unchanged",
                                      "chunks sent", "instances sent", "meshes imported", "textures imported", "textures fixed",
+                                     "textures retried",
                                      "materials changed", "reused", "weights updated", "lights changed",
                                      "recognized by name", "moved in Resonite")}
         self.cache: dict | None = None   # uid -> entry from the last sync of this collection (None: no reuse)
@@ -371,7 +383,8 @@ class Syncer:
     # ------------------------------------------------------------------ assets
     def direct_load_old_textures(self):
         """Turn DirectLoad on for uncompressed textures sent before sync set it (see texture_file); this also
-        loads the ones that had failed."""
+        loads the ones that had failed. Only exactly these flags: compressed ones (Z, 7 or neither P nor C) need
+        DirectLoad off, or Resonite ignores their format."""
         for s in self.tex_root.get("children") or []:
             parts = _tag(s).split(":")
             c = self.component(s, "StaticTexture2D")
@@ -384,20 +397,26 @@ class Syncer:
     def texture(self, img, point: bool) -> str:
         return self.texture_file(convert.image_file(img), img.name, point)
 
-    def texture_file(self, path: str, name: str, point: bool, clamp: bool = False, compress: bool = False) -> str:
+    def texture_file(self, path: str, name: str, point: bool, clamp: bool = False, compress: bool = False,
+                     fmt: str | None = None) -> str:
         """StaticTexture2D component id for a PNG/JPG file (content-addressed: imported once). clamp: the edges
         don't wrap (blend colour maps); uncompressed when point filtered (pixel art) or clamped (weights), unless compress
-        is set (large baked maps)."""
+        is set (baked maps). fmt: the compressed format to ask for (a FORMATS key), else Resonite picks BC1 for opaque
+        pixels and BC3 for others. The tag changes with the format, so a world gets the texture again when it does."""
         raw = (point or clamp) and not compress
-        tag = f"rb:tex:{_file_hash(path)}:{'P' if point else 'B'}{'C' if clamp else ''}{'Z' if point and compress else ''}"
+        fmt = None if raw else fmt
+        tag = (f"rb:tex:{_file_hash(path)}:{'P' if point else 'B'}{'C' if clamp else ''}{'Z' if point and compress else ''}"
+               f"{FORMATS[fmt] if fmt else ''}")
         self.used.add(tag)
         if self._cur_textures is not None:
             self._cur_textures.add(tag)
         if tag in self.textures:
+            if not raw:
+                self._check_loaded(tag, path)
             return self.textures[tag]
         slot = self.q.add_slot(self.tex_root["id"], name, tag=tag)
         wrap = enum("Clamp" if clamp else "Repeat", "TextureWrapMode")
-        members = self._filter("StaticTexture2D", {
+        members = {
             "URL": uri(""),  # filled in by flush() once the import returns
             "FilterMode": enum_n("Point" if point else "Bilinear", "TextureFilterMode"),
             "Uncompressed": b(raw),  # block compression smears pixel art and weight maps
@@ -406,12 +425,56 @@ class Syncer:
             "DirectLoad": b(raw),
             "WrapModeU": wrap,
             "WrapModeV": wrap,
-        })
+        }
+        if fmt:  # only used when DirectLoad is off
+            members["PreferredFormat"] = enum_n(fmt, "TextureCompression")
+        members = self._filter("StaticTexture2D", members)
         cid = self.q.add_component(slot, "StaticTexture2D", members)
         self.pending_textures.append((path, members))
         self.textures[tag] = cid
+        self.tex_slots[tag] = {"id": slot, "components": []}
+        if not raw:
+            self._watch(tag, cid)
         self.stats["textures imported"] += 1
         return cid
+
+    def _watch(self, tag: str, cid: str):
+        """A Texture2DAssetMetadata next to a converted texture: it tells the next sync whether the texture loaded."""
+        slot = self.tex_slots.get(tag)
+        if slot is None or self.component(slot, "Texture2DAssetMetadata") or "Texture" not in self.known_members(
+                "Texture2DAssetMetadata"):
+            return
+        mid = self.add(slot["id"], "Texture2DAssetMetadata", {"Texture": ref(cid)})
+        slot.setdefault("components", []).append({"id": mid, "componentType": "Texture2DAssetMetadata", "members": {}})
+
+    def _check_loaded(self, tag: str, path: str):
+        """Import a converted texture again when it hasn't loaded for RETRY_AFTER seconds, as a file with other bytes.
+        Resonite fails to convert a few % of imports and remembers that for the session, also for the same file
+        imported again; changed bytes make it a new asset. Each try waits twice as long, at most RETRIES per session."""
+        if tag in self.tex_checked:
+            return
+        self.tex_checked.add(tag)
+        key = (self.link.url, tag)
+        slot = self.tex_slots.get(tag)
+        meta = self.component(slot, "Texture2DAssetMetadata") if slot else None
+        if meta is None:
+            self._watch(tag, self.textures[tag])
+            return
+        variant = (meta.get("members") or {}).get("ActualLoadedVariant")
+        if not isinstance(variant, dict) or variant.get("value"):  # loaded, or this build can't say
+            _unloaded.pop(key, None)
+            return
+        now = time.monotonic()
+        seen = _unloaded.setdefault(key, [now, 0])
+        if seen[1] >= RETRIES or now - seen[0] < RETRY_AFTER * 2 ** seen[1]:
+            return
+        seen[0], seen[1] = now, seen[1] + 1
+        members = {"URL": uri("")}  # filled in by flush()
+        self.q.update_component(self.textures[tag], members)
+        self.pending_textures.append((convert.changed_copy(path, f"ResoBuild try {seen[1] + 1} {time.time_ns()}"),
+                                      members))
+        self.stats["textures retried"] += 1
+        self.log(f"note: Resonite didn't load the texture {_val(slot, 'name') or tag!r}; importing it again")
 
     def material(self, mat, uid: str) -> str:
         """Material component id; created, updated in place, or replaced when unlit/lit flips. `mat` is a Blender
@@ -536,12 +599,15 @@ class Syncer:
         info = convert.material_info(bm.mat)
         tex = self.texture(info.image, info.point_filter) if info.image else None
 
-        def baked(img):
-            # small maps go uncompressed with DirectLoad (see texture_file); a 4096 one would take 85 MB of VRAM
-            small = img.size[0] <= 1024
-            return self.texture_file(lightbake.image_file(img), img.name, point=bm.point, clamp=small, compress=not small)
+        def baked(img, fmt=None):
+            # compressed: a 1024 map takes 1.4 MB of video memory as BC7, 5.6 MB uncompressed. Maps up to RAW_MAPS go
+            # uncompressed with DirectLoad, which never fails to load (see texture_file) and costs little at that size
+            small = img.size[0] <= RAW_MAPS
+            return self.texture_file(lightbake.image_file(img), img.name, point=bm.point, clamp=small, compress=not small,
+                                     fmt=fmt)
 
-        light, ao = baked(bm.light), baked(bm.ao) if bm.ao else None
+        # light as BC7: as small as BC3 and much finer than BC1 on dark gradients. Occlusion is blurry grey: BC1
+        light, ao = baked(bm.light, "BC7_LZMA"), baked(bm.ao) if bm.ao else None
         gain = lightbake.emission_gain(bm.light)
         members = {"AlbedoColor": colorx(*info.color), "AlbedoTexture": ref(tex), "AlbedoUV": i32(0),
                    "Smoothness": f(0.0), "Metallic": f(0.0),
@@ -645,8 +711,9 @@ class Syncer:
         self.mat_root = self.child_by_tag(assets_full, "rb:materials", "Materials")
         self.mesh_root = self.child_by_tag(assets_full, "rb:meshes", "Meshes")
 
-        self.textures = {_tag(s): self.component(s, "StaticTexture2D")["id"] for s in self.tex_root.get("children") or []
-                         if _tag(s).startswith("rb:tex:") and self.component(s, "StaticTexture2D")}
+        self.tex_slots = {_tag(s): s for s in self.tex_root.get("children") or []
+                          if _tag(s).startswith("rb:tex:") and self.component(s, "StaticTexture2D")}
+        self.textures = {t: self.component(s, "StaticTexture2D")["id"] for t, s in self.tex_slots.items()}
         self.direct_load_old_textures()
         self.meshes = {_tag(s): self.component(s, "StaticMesh")["id"] for s in self.mesh_root.get("children") or []
                        if _tag(s).startswith("rb:mesh:") and self.component(s, "StaticMesh")}
