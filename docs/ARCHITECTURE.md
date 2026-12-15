@@ -290,8 +290,9 @@ A lamp's `reso_light_mode` is *Baked Only* (default), *Live* or *Avatars and Pro
   Walls don't count as blocking (lights without shadows shine through them), nor do range and cone within an object, so
   a flat wall never changes halfway. A material's **Real Lights** setting overrules it.
 - **Brightness:** Blender falls off with 1/d², Unity with 1 / (1 + 25 d²/range²), so the two are matched 2 m from the
-  lamp. Unity's intensity is a gamma value here (`m_LightsUseLinearIntensity: 0` in Renderite), hence the power of
-  1/2.2. The automatic range ends where a white surface gets 0.02. Area lamps become 150° spots.
+  lamp, or a third of the range when that is closer. Unity's intensity is a gamma value here
+  (`m_LightsUseLinearIntensity: 0` in Renderite), hence the power of 1/2.2. **Range** is 1 m by default; at 0 it is
+  automatic and ends where a white surface gets 0.02. Area lamps become 150° spots.
 
 ### Diagnostics
 
