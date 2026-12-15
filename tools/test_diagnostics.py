@@ -29,7 +29,7 @@ def material(name, size, point=True, image=None):
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     t = m.node_tree.nodes.new("ShaderNodeTexImage")
-    t.image = image or bpy.data.images.new(name, *size)
+    t.image = image or bpy.data.images.new(name, *size, alpha=True)
     if image is None:
         t.image.pixels.foreach_set(np.random.default_rng(len(name)).random(size[0] * size[1] * 4, np.float32))
     t.interpolation = "Closest" if point else "Linear"
@@ -78,6 +78,7 @@ check("shared textures count once", s["textures"][0] == 2, s)
 tex = {t.name: t for t in r.textures.values()}
 check("uncompressed: 4 bytes per pixel and mipmaps", tex["Sharp"].vram == int(64 * 64 * 4 * 4 / 3), tex["Sharp"])
 check("compressed with alpha: 1 byte", tex["Smooth"].vram == int(128 * 64 * 4 / 3), tex["Smooth"])
+check("formats as Resonite picks them", (tex["Sharp"].format, tex["Smooth"].format) == ("RGBA32", "BC3"))
 check("triangles, draw calls, lights, colliders", (s["triangles"], s["draws"], s["lights"], s["shadow_lights"],
                                                  s["colliders"]) == (36, 3, 1, 1, 2), s)
 only = diag.summary(r, {"C"})
@@ -86,6 +87,28 @@ check("who uses a texture", sorted(r.users(tex["Sharp"])) == ["A", "B"], r.users
 b.hide_render = True
 check("hidden objects keep their memory but draw nothing", diag.summary(diag.analyze(scene.collection))["triangles"] == 24)
 b.hide_render = False
+
+# opaque pixels in a file with an alpha channel: BC1 all the same, for PNGs the add-on writes and files on disk
+solid = material("Solid", (64, 32), point=False)
+solid.node_tree.nodes["Image Texture"].image.pixels.foreach_set(np.ones(64 * 32 * 4, np.float32))
+scene.render.image_settings.file_format, scene.render.image_settings.color_mode = "PNG", "RGBA"
+ondisk = os.path.join(folder, "solid.png")
+solid.node_tree.nodes["Image Texture"].image.save_render(ondisk, scene=scene)
+disk = material("Disk", None, point=False, image=bpy.data.images.load(ondisk))
+see = bpy.data.images.new("see", 8, 8, alpha=True)
+see.pixels.foreach_set(np.full(8 * 8 * 4, 0.5, np.float32))
+see.save_render(os.path.join(folder, "holes.png"), scene=scene)
+holes = material("Holes", None, point=False, image=bpy.data.images.load(os.path.join(folder, "holes.png")))
+extra = [cube("Solid", solid, -4), cube("Disk", disk, -8), cube("Holes", holes, -12)]
+bpy.context.view_layer.update()
+tex = {t.name: t for t in diag.analyze(scene.collection).textures.values()}
+check("opaque pixels with an alpha channel: BC1, half a byte", diag.image_info(ondisk)[2] and all(
+    tex[n].alpha and tex[n].opaque and tex[n].format == "BC1" and tex[n].vram == int(64 * 32 * 0.5 * 4 / 3)
+    for n in ("Solid", "solid.png")), {n: tex.get(n) for n in ("Solid", "solid.png")})
+check("transparent pixels in a file: BC3", tex["holes.png"].opaque is False and tex["holes.png"].format == "BC3",
+      tex["holes.png"])
+for o in extra:
+    bpy.data.objects.remove(o)
 
 # ------------------------------------------------------------------------------------------ against a real sync
 for o in (a, b):
@@ -109,7 +132,9 @@ used = {m["targetId"] for c_ in comps("PBS_Metallic") + comps("PBS_MultiUV_Metal
         for k, m in c_["members"].items() if k in ("AlbedoTexture", "EmissiveMap", "OcclusionMap") and m["targetId"]}
 check("as many textures", s["textures"][0] == len(used), (s["textures"], len(used)))
 check("the same formats", sum(t.uncompressed for t in r.textures.values()) == sum(
-    c_["members"]["Uncompressed"]["value"] for c_ in comps("StaticTexture2D")))
+    c_["members"]["Uncompressed"]["value"] for c_ in comps("StaticTexture2D")) and sum(
+    bool(t.preferred) for t in r.textures.values()) == sum("PreferredFormat" in c_["members"] for c_ in comps("StaticTexture2D")))
+check("small baked maps: uncompressed", {t.format for t in r.textures.values() if t.kind.startswith("Baked")} == {"RGBA32"})
 full = [c_ for c_ in comps("MeshRenderer") if not (WORLD.slots[c_["slot"]]["tag"] or "").startswith("rb:lod")]
 check("as many renderers and draw calls", s["renderers"] == len(full) and s["draws"] == sum(
     len(c_["members"]["Materials"]["elements"]) for c_ in full), (s["renderers"], len(full)))
@@ -138,6 +163,9 @@ bpy.ops.resobuild.analyze()
 check("a cheap scene gets no memory suggestions", not {"LINEAR", "SHRINK", "SHARE", "NO_AO"} & set(offers()), offers())
 # a big texture on a 2 m cube: 512 pixels on 2 m are fine; the same on a 10 cm cube is far too sharp
 huge, tiny = material("Huge", (1024, 1024)), material("Tiny", (2048, 2048), point=False)
+opaque = np.array(bpy.data.images["Tiny"].pixels[:], np.float32).reshape(-1, 4)
+opaque[:, 3] = 1  # Blender's halved copy has no alpha channel: an opaque texture stays BC1
+bpy.data.images["Tiny"].pixels.foreach_set(opaque.ravel())
 big, small = cube("Big", huge, 20), cube("Small", tiny, 24)
 copy = huge.copy()  # an image with the same contents: sent once, but both have to change
 twin = bpy.data.images.new("Huge.001", 1024, 1024)
@@ -194,7 +222,22 @@ for o, at in zip(lights, ((40, -3, 0), (43, 0, 1), (40, 3, 3), (37, 1, -3))):
     o.data.reso_light_mode, o.data.energy, o.location = "BAKED", 100, at
 bpy.ops.resobuild.bake_light()
 bpy.ops.resobuild.analyze()
-check("separate maps: sharing one is suggested", "SHARE" in offers() and offers()["SHARE"].objects == ["Walls"], offers())
+maps = {t.kind: t for t in diag._reports[scene.name].textures.values() if t.kind.startswith("Baked") and t.width >= 512}
+check("light maps: BC7, 1 byte per pixel", maps["Baked light"].format == "BC7"
+      and maps["Baked light"].vram == int(1024 * 1024 * 4 / 3), maps["Baked light"])
+check("occlusion: half the size, BC1", maps["Baked occlusion"].format == "BC1"
+      and maps["Baked occlusion"].vram == int(512 * 512 * 0.5 * 4 / 3), maps["Baked occlusion"])
+check("the estimate for a baked map is what the report says", optimize._map_vram(1024) == maps["Baked light"].vram
+      and optimize._map_vram(512, True) == maps["Baked occlusion"].vram and optimize._map_vram(256) == int(256 * 256 * 16 / 3))
+check("compressed maps: one shared map saves nothing", "SHARE" not in offers(), offers())
+sync.RAW_MAPS = 1024  # as maps up to 1024 were sent before: uncompressed
+bpy.ops.resobuild.analyze()
+aos = {i.ao["rb_light_hash"] for i in wall2.reso_lightmaps}  # identical maps are sent once
+now = 4 * optimize._map_vram(1024) + len(aos) * optimize._map_vram(512, True)
+check("separate maps: sharing one is suggested", "SHARE" in offers() and offers()["SHARE"].objects == ["Walls"]
+      and offers()["SHARE"].saves == now - optimize._map_vram(2048) - optimize._map_vram(1024, True)
+      and sum(v for k, (_, v) in diag.summary(diag._reports[scene.name], {"Walls"})["kinds"].items()
+              if k.startswith("Baked")) == now, (offers(), now))
 check("select its objects", bpy.ops.resobuild.optimize_select(key="SHARE", title=offers()["SHARE"].title) == {"FINISHED"}
       and bpy.context.selected_objects == [wall2])
 check("Bake Shared", press("SHARE") and not len(wall2.reso_lightmaps) and wall2.reso_lightmap
@@ -213,9 +256,10 @@ check("a re-bake keeps the filter", wall2.reso_lightmap.reso_light_filter == "LI
 w0.interpolation = "Linear"
 check("Remove occlusion", press("NO_AO") and wall2.reso_lightmap and not wall2.reso_lightmap_ao
       and not a.reso_lightmap_ao and not group.ao and not diag.summary(diag._reports[scene.name])["kinds"]["Baked occlusion"][0])
+sync.RAW_MAPS = 256
 
 big.hide_render = True
-huge.node_tree.nodes["Image Texture"].image = bpy.data.images["Tiny"]
+huge.node_tree.nodes["Image Texture"].image = material("Hide", (2048, 2048), point=False).node_tree.nodes["Image Texture"].image
 bpy.ops.resobuild.analyze()
 check("hidden objects that take memory", offers()["HIDDEN"].objects == ["Big"], offers())
 big.hide_render = False
