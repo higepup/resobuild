@@ -11,7 +11,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fakeworld import URL, WORLD, sync  # noqa: E402
 import resobuild  # noqa: E402
-from resobuild import convert, lightbake  # noqa: E402
+from resobuild import convert, lightbake, lightgroups  # noqa: E402
 
 failures = []
 
@@ -275,8 +275,7 @@ run()
 check("switched off: plain materials again", not comps("PBS_MultiUV_Metallic"))
 
 # a new subset gets its own UVs and map; operators and panel
-select(red)
-scene.reso_light_size, scene.reso_light_samples = "512", 8
+lightgroups.add_group(scene, [red], size="512", samples=8)
 check("the operator bakes a subset", bpy.ops.resobuild.bake_light() == {"FINISHED"} and red.reso_lightmap
       and red.reso_lightmap != room.reso_lightmap and room.reso_lightmap == img2)
 check("the UV operator drops a bake that no longer fits", bpy.ops.resobuild.light_uv() == {"FINISHED"}

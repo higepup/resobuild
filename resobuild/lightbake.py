@@ -682,12 +682,20 @@ def _store(name, rgba8, uid, peak=None, strength=1.0):
 
 
 def bake(context, objs, size=2048, samples=128, sky=False, ao=True, ao_distance=1.0, log=print,
-         layout="PACKED"):
+         layout="PACKED", name=None):
     """Bake the light on `objs` into one shared lightmap, or with the Material layout one per material, and put it
-    on them. Returns the (first) light image. With the Texture and Material layouts, `size` is the largest map."""
+    on them. Returns the (first) light image. With the Texture and Material layouts, `size` is the largest map.
+    name: what to call a shared map (default: the first object)."""
     objs = list(objs)
     if not objs:
         raise ValueError("nothing to bake")
+    # a re-bake keeps its Strength and Filter, also when objects joined or new UVs drop the old maps
+    before = {i["rb_light_uid"]: i for i in (convert.setting(o, "reso_lightmap", None) for o in objs) if i}
+    uid, strength, filtering = None, 1.0, "FOLLOW"
+    if len(before) == 1:
+        (uid, prev), = before.items()
+        strength = float(convert.setting(prev, "reso_light_strength", 1.0))
+        filtering = convert.setting(prev, "reso_light_filter", "FOLLOW")
     if not has_uvs(objs, layout, size):
         density = make_uvs(context, objs, size, log, layout)
         log(f"new lightmap UVs: {density:.0f} pixels per metre, largest map {texture_size(objs[0]) or size}")
@@ -809,20 +817,19 @@ def bake(context, objs, size=2048, samples=128, sky=False, ao=True, ao_distance=
     if brightest < 1e-4:
         log("no light reached these objects: add a lamp, or a material with Emission Strength above 0")
     peak = min(max(brightest, 1e-3), MAX_PEAK)
-    # a re-bake of the same objects keeps its ID and Strength, so sync updates the materials in place
     old = set().union(*map(_all_images, objs))
-    uids = {i["rb_light_uid"] if i else None for i in (convert.setting(o, "reso_lightmap", None) for o in objs)}
-    prev = convert.setting(objs[0], "reso_lightmap", None) if len(uids) == 1 else None
-    uid = prev["rb_light_uid"] if prev else uuid.uuid4().hex[:8]
-    strength = float(convert.setting(prev, "reso_light_strength", 1.0)) if prev else 1.0
-    filtering = convert.setting(prev, "reso_light_filter", "FOLLOW") if prev else "FOLLOW"
+    # it also keeps its ID, so sync updates the materials in place; unless objects outside still show the old maps:
+    # two bakes with one ID would share their materials
+    rest = (convert.setting(o, "reso_lightmap", None) for o in set(bpy.data.objects) - set(objs))
+    if uid is None or any(i and i.get("rb_light_uid") == uid for i in rest):
+        uid = uuid.uuid4().hex[:8]
     made = {}
     for k in keys:
-        name = objs[0].name if k is ANY else k.name if k else "Default"
-        img = _store(f"RB Light {name}", srgb8(emit[k] / peak), uid, peak, strength)
+        label = (name or objs[0].name) if k is ANY else k.name if k else "Default"
+        img = _store(f"RB Light {label}", srgb8(emit[k] / peak), uid, peak, strength)
         _set(img, "reso_light_filter", filtering)
         img["rb_light_live"] = sorted(o.name for o in live)
-        made[k] = img, _store(f"RB AO {name}", srgb8(occlusion[k]), uid) if ao else None
+        made[k] = img, _store(f"RB AO {label}", srgb8(occlusion[k]), uid) if ao else None
     for o in objs:
         if split:
             own = [(m, *made[m]) for m in dict.fromkeys([convert.slot_material(s) for s in o.material_slots] or [None])
@@ -843,12 +850,8 @@ def uid_for(mat_uid: str, baked: BakedMaterial) -> str:
     return f"{mat_uid}{'m' if baked.only else 'l'}" + hashlib.sha256(baked.light["rb_light_uid"].encode()).hexdigest()[:8]
 
 
-# ------------------------------------------------------------------------------------------- operators, panel
-def _layout(scene) -> str:
-    """The layout to bake with, from the scene's settings."""
-    return "MATERIAL" if scene.reso_light_layout == "TEXTURE" and scene.reso_light_split else scene.reso_light_layout
-
-
+# ------------------------------------------------------------------------------------------- properties
+# The groups of objects to bake, their settings, the operators and the panel are in lightgroups.
 def _same_settings(img, context):
     """The maps of one bake (one per material) keep one Strength and Filter."""
     uid = img.get("rb_light_uid")
@@ -857,80 +860,6 @@ def _same_settings(img, context):
             for name in ("reso_light_strength", "reso_light_filter"):
                 if getattr(other, name) != getattr(img, name):
                     setattr(other, name, getattr(img, name))
-
-
-def _targets(context):
-    objs = list(context.selected_objects) or [o for o in (context.active_object,) if o]
-    objs.sort(key=lambda o: (o != context.active_object, o.name))
-    return [o for o in objs if can_bake(o)], [o for o in objs if o.type == "MESH" and not can_bake(o)]
-
-
-class _Base:
-    bl_options = {"REGISTER", "UNDO"}
-
-    @classmethod
-    def poll(cls, context):
-        return context.mode == "OBJECT" and context.active_object is not None
-
-    def _run(self, context, work):
-        objs, skipped = _targets(context)
-        for o in skipped:
-            self.report({"WARNING"}, f"{o.name!r} skipped: terrain, scatter, water and colliders can't be baked")
-        if not objs:
-            self.report({"ERROR"}, "Select one or more mesh objects to bake")
-            return {"CANCELLED"}
-        context.window_manager.progress_begin(0, 1)
-        try:
-            msg = work(objs, lambda m: self.report({"WARNING"}, m))
-        except (ValueError, RuntimeError) as e:
-            self.report({"ERROR"}, str(e))
-            return {"CANCELLED"}
-        finally:
-            context.window_manager.progress_end()
-        self.report({"INFO"}, msg)
-        return {"FINISHED"}
-
-
-class RESOBUILD_OT_light_uv(_Base, bpy.types.Operator):
-    bl_idname = "resobuild.light_uv"
-    bl_label = "Create Lightmap UV"
-    bl_description = (f"Give the selected objects a shared, non-overlapping UV map called {UV_NAME}. Their "
-                      "texture UVs stay as they are. Bake Lighting does this by itself when it is needed")
-
-    def execute(self, context):
-        size = int(context.scene.reso_light_size)
-        return self._run(context, lambda objs, log: f"Lightmap UVs for {len(objs)} object(s): "
-                         f"{make_uvs(context, objs, size, log, _layout(context.scene)):.0f} "
-                         "pixels per metre")
-
-
-class RESOBUILD_OT_bake_light(_Base, bpy.types.Operator):
-    bl_idname = "resobuild.bake_light"
-    bl_label = "Bake Lighting"
-    bl_description = ("Bake the light of lamps and glowing materials onto the selected objects. "
-                      "Blender doesn't respond while it bakes")
-
-    def execute(self, context):
-        s = context.scene
-
-        def work(objs, log):
-            bake(context, objs, int(s.reso_light_size), s.reso_light_samples, s.reso_light_sky, s.reso_light_ao,
-                 s.reso_light_ao_distance, log, _layout(s))
-            return f"Baked light for {len(objs)} object(s); Sync sends it"
-        return self._run(context, work)
-
-
-class RESOBUILD_OT_clear_light(_Base, bpy.types.Operator):
-    bl_idname = "resobuild.clear_light"
-    bl_label = "Remove Baked Light"
-    bl_description = "Remove the baked light from the selected objects (their lightmap UVs stay)"
-
-    def execute(self, context):
-        def work(objs, log):
-            for o in objs:
-                clear(o)
-            return f"Removed baked light from {len(objs)} object(s)"
-        return self._run(context, work)
 
 
 def fold(layout, scene, name, text) -> bool:
@@ -942,57 +871,6 @@ def fold(layout, scene, name, text) -> bool:
     return is_open
 
 
-class RESOBUILD_PT_light(bpy.types.Panel):
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "ResoBuild"
-    bl_label = "Baked Lighting"
-    bl_parent_id = "RESOBUILD_PT_panel"
-    bl_options = {"DEFAULT_CLOSED"}
-
-    @classmethod
-    def poll(cls, context):
-        o = context.active_object
-        return o is not None and (o.type == "LIGHT" or can_bake(o))
-
-    def draw(self, context):
-        layout, s, obj = self.layout, context.scene, context.active_object
-        if obj.type == "LIGHT":
-            lamps.draw(layout, obj)
-            return
-        col = layout.column()
-        col.prop(s, "reso_light_layout")
-        if s.reso_light_layout == "TEXTURE":
-            col.prop(s, "reso_light_split")
-        col.prop(s, "reso_light_size", text="Largest Map" if s.reso_light_layout == "TEXTURE" else "Map Size")
-        col.prop(s, "reso_light_samples")
-        col.prop(s, "reso_light_sky")
-        row = col.row(align=True)
-        row.prop(s, "reso_light_ao")
-        sub = row.row(align=True)
-        sub.enabled = s.reso_light_ao
-        sub.prop(s, "reso_light_ao_distance", text="Distance")
-        objs, _ = _targets(context)
-        col.label(text=f"{len(objs)} object(s), " + ("a map per material" if _layout(s) == "MATERIAL" else "one shared map"), icon="OBJECT_DATA")
-        col.operator("resobuild.light_uv", icon="UV")
-        col.operator("resobuild.bake_light", icon="LIGHT")
-        if obj.reso_lightmap:
-            box = layout.box()
-            box.prop(obj, "reso_lightmap_on")
-            box.prop(obj.reso_lightmap, "reso_light_strength")
-            box.prop(obj.reso_lightmap, "reso_light_filter")
-            if sorted(o.name for o in live_lamps(s)) != list(obj.reso_lightmap.get("rb_light_live") or ()):
-                box.label(text="Live lamps changed: bake again", icon="ERROR")
-            mats = [m for m in dict.fromkeys(map(convert.slot_material, obj.material_slots)) if m]
-            if mats:
-                sub = box.column(align=True)
-                if fold(sub, s, "reso_show_react", "React to real lights"):
-                    for m in mats:
-                        sub.prop(m, "reso_light_react", text=m.name)
-            box.operator("resobuild.clear_light", icon="X")
-
-
-_classes = (RESOBUILD_OT_light_uv, RESOBUILD_OT_bake_light, RESOBUILD_OT_clear_light)
 _props = []
 
 
@@ -1025,12 +903,6 @@ def register():
             ("REACT", "React", "Baked light plus real lights, sun and ambient light"),
             ("BAKED", "Baked Only", "Show only the baked light")],
         description="How this material reacts to lights in Resonite on objects with baked light"))
-    prop(T.Scene, "reso_light_layout", P.EnumProperty(
-        name="Layout", default="PACKED", items=[
-            ("PACKED", "Packed", "A fresh unwrap with the same detail on every surface"),
-            ("TEXTURE", "Same as Texture", "The texture UVs' own layout, so light pixels line up with texture pixels. "
-                                           "Faces that share texture space get their own copy of it")],
-        description="How the light is laid out in its map"))
     prop(T.Image, "reso_light_filter", P.EnumProperty(
         name="Filter", default="FOLLOW", update=_same_settings, items=[
             ("FOLLOW", "Like the Texture", "Closest or Linear like each material's own texture. A map shared by both "
@@ -1039,31 +911,9 @@ def register():
         description="Filtering of the baked maps in Resonite. No new bake needed"))
     prop(T.Scene, "reso_show_react", P.BoolProperty(
         name="React to Real Lights", description="Show how each material reacts to lights in Resonite"))
-    prop(T.Scene, "reso_light_split", P.BoolProperty(
-        name="One Map per Material", default=False,
-        description="Give every material its own light map, laid out like its texture (with extra copies beside it where "
-                    "faces share texture space). Easier to paint on by hand (a new bake replaces that); more textures than one shared map"))
-    prop(T.Scene, "reso_light_size", P.EnumProperty(
-        name="Map Size", default="2048", items=[(str(n), str(n), "") for n in (512, 1024, 2048, 4096)],
-        description="Pixels along each side of the map the selected objects share"))
-    prop(T.Scene, "reso_light_samples", P.IntProperty(
-        name="Samples", default=128, min=1, soft_max=1024, description="Cycles samples per pixel; the result is denoised"))
-    prop(T.Scene, "reso_light_sky", P.BoolProperty(
-        name="Include Sun and Sky", default=False,
-        description="Also bake sun lamps and the World. Leave it off when the Resonite world has its own sun and sky, "
-                    "or they count twice"))
-    prop(T.Scene, "reso_light_ao", P.BoolProperty(
-        name="Occlusion", default=True,
-        description="Also bake ambient occlusion, which keeps Resonite's ambient light out of corners"))
-    prop(T.Scene, "reso_light_ao_distance", P.FloatProperty(
-        name="Occlusion Distance", default=1.0, min=0.01, unit="LENGTH", description="How far surfaces darken each other"))
-    for c in _classes:
-        bpy.utils.register_class(c)
 
 
 def unregister():
-    for c in reversed(_classes):
-        bpy.utils.unregister_class(c)
     for owner, name in reversed(_props):
         delattr(owner, name)
     _props.clear()

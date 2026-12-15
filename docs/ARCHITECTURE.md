@@ -98,8 +98,9 @@ excluded from the view layer.
 **`pan`**: scrolling textures: the material settings, their panel and the driven preview nodes. See
 [Scrolling textures](#scrolling-textures).
 
-**`lightbake`**: baked lighting: lightmap UVs, the Cycles bake, its settings and panel. See
-[Baked lighting](#baked-lighting).
+**`lightbake`**: baked lighting: lightmap UVs and the Cycles bake. See [Baked lighting](#baked-lighting).
+
+**`lightgroups`**: the groups of objects to bake together, their settings, operators and panel.
 
 **`lightlayout`**: lightmap UVs in the textures' own layout (pure numpy).
 
@@ -232,11 +233,16 @@ emission is added without being multiplied by the albedo, so the bake stores tex
 sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 1. Baked ambient occlusion goes in
 `OcclusionMap` on the same channel. Albedo stays on channel 0 and the surface still reacts to real lights.
 
+- **Light groups** (`lightgroups`) say what is baked together. `Scene.reso_light_groups` holds each group's name, uid
+  and bake settings; `Object.reso_light_group` names the group by uid, so renames, duplicates and deletions need no
+  care. The state in the list (`state()`) is worked out from the objects' bakes when it is drawn. Baking a group doesn't
+  depend on selection or visibility. `upgrade()` runs when a file opens and once makes a group per bake
+  for files from before groups; the old `Scene.reso_light_*` settings are still read for that.
 - **Lightmap UVs** are a UV map called `RB Lightmap` (`convert.LIGHTMAP_UV`), shared by all objects baked together and
   packed at one texel density. They are made on temporary meshes in world space; only the UV map is written back.
   Objects sharing a mesh get their own copies. Meshes with all 8 UV maps taken reuse an empty one (every corner on one
   point), or give an error. `rb_light_set` on an object records the set and its face and corner counts; Bake Lighting
-  makes new UVs when the selection or the topology no longer fits, and otherwise keeps them (hand edits too).
+  makes new UVs when the group's objects or their topology no longer fit, and otherwise keeps them (hand edits too).
   New UVs drop the old bake.
 - **Layouts.** *Packed* is a fresh unwrap. *Same as Texture* (`lightlayout`) keeps the texture UVs' layout, so every
   light pixel covers exactly one texture pixel. Faces that share texture space (stacked, mirrored, tiled) go on further
@@ -256,7 +262,9 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
   `convert.measuring_shapes` keeps change tracking and auto-sync from seeing the temporary changes.
 - **Storage.** The maps are PNGs packed in the .blend, on `Object.reso_lightmap` and `reso_lightmap_ao`. The light map
   is divided by its peak (at most 1, white on screen; a higher one makes dark areas of an 8-bit map grainy), and `EmissiveColor` (linear) is peak x **Strength**, so
-  Strength changes need no new bake. A re-bake of the same objects keeps `rb_light_uid`, so materials update in place. Maps painted on by hand are
+  Strength changes need no new bake. A re-bake keeps Strength, Filter and
+  `rb_light_uid`, so materials update in place. It gets a new ID when objects outside it still show the old maps (taken out of the group), or the
+  two bakes would share their materials. Maps painted on by hand are
   sent as painted; a new bake replaces them.
 - **Sync** makes one `lightbake.BakedMaterial` per material and bake. They are updated before the reuse check, so
   edits to the original material reach them even when no object is rebuilt. The texture colour inside the light map only
