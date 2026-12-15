@@ -368,6 +368,43 @@ lay = panel()
 check("the panel draws the status", any("Tiled" in t for t in lay.labels) and "merge" in lay.props
       and any(o.idname == "resobuild.atlas_check" for o in lay.ops), lay.labels)
 
+# ------------------------------------------------------------------------------------------ colliders of a merged group
+def collider_mesh(slot):
+    c = comp(slot, "MeshCollider")
+    return target(c, "Mesh") if c else None
+
+
+run()
+ms = merged_slot(g)
+check("Merged Collider is off by default: no member collides, no collider", not g.collide and collider_mesh(ms) is None
+      and "collide" in lay.props)
+a.reso_collider = "mesh"
+run()
+ms = merged_slot(g)
+cm, rm = collider_mesh(ms), target(comp(ms, "MeshRenderer"), "Mesh")
+own = ASSETS[cm["members"]["URL"]["value"]][0] if cm else None
+check("a member with a Mesh collider: a collider of its own part only", cm is not None and cm is not rm
+      and own["vertexCount"] < mesh_of(ms).header["vertexCount"] and len(own["submeshes"]) == 1, own)
+g.collide = True
+stats, _ = run()
+ms = merged_slot(g)
+check("Merged Collider: the whole merged mesh collides", collider_mesh(ms) is target(comp(ms, "MeshRenderer"), "Mesh")
+      and len(comps("MeshCollider")) == 1 and stats.get("rebuilt") == 1, stats)
+check("and the status says so", atlas._status[g.uid]["collide"]
+      and any("collides" in t for t in panel().labels))
+a.reso_collider = "none"
+before = writes()
+stats, _ = run()
+check("then each object's Mesh collider doesn't matter", writes() == before, stats)
+a.reso_collider = "box"
+run()
+check("a Box collider still keeps its object apart", slot_of(a) is not None and comp(slot_of(a), "BoxCollider")
+      and collider_mesh(merged_slot(g)) is not None and dict(atlas._status[g.uid]["separate"]).get("A") == "has a box collider")
+a.reso_collider = "none"
+g.collide = False
+run()
+check("Merged Collider off again: no collider", collider_mesh(merged_slot(g)) is None and not comps("MeshCollider"))
+
 # ------------------------------------------------------------------------------------------ one slot per object
 g.merge = False
 run()

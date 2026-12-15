@@ -12,7 +12,8 @@ like light groups. At each sync `build()` makes a `Plan` per group:
 - `Plan.remap()` moves the texture UVs of atlased faces into their rect and marks the faces with an atlas code
   (`code()`), which sync turns into the atlas material (or its baked-light version).
 - With Merge Meshes, the members become one mesh on one slot (`rb:atlas:<group uid>:<hash>`), in the build root's
-  space. Members that can't be merged stay separate objects.
+  space. Members that can't be merged stay separate objects. With Merged Collider, all of that mesh collides; without
+  it, only the members whose Collider is Mesh.
 """
 from __future__ import annotations
 
@@ -164,6 +165,7 @@ class Plan:
     def __init__(self, group, members, depsgraph):
         self.name, self.uid = group.name, group.uid
         self.size, self.merge = int(group.size), bool(group.merge)
+        self.collide = self.merge and bool(group.collide)  # the whole merged mesh collides
         self.pads = {False: int(group.padding), True: -(-int(group.padding) // 2)}  # Linear, Closest
         self.objects_left = {o.name: "terrain, scatter, water and colliders keep their own materials"
                              for o in members if not can_atlas(o)}
@@ -365,7 +367,7 @@ class Plan:
                 "memory": (before, sum(atlaspack.vram(am.page.w, am.page.h, bpp(am.kind)) for am in self.materials)),
                 "pages": [(kind_text(am.kind), am.page.w, am.page.h) for am in self.materials],
                 "left": sorted(self.left.items()), "objects_left": sorted(self.objects_left.items()),
-                "merge": self.merge, "merged": len(self.merged), "hidden": len(self.hidden),
+                "merge": self.merge, "collide": self.collide, "merged": len(self.merged), "hidden": len(self.hidden),
                 "separate": sorted(self.separate.items()), "split": self.split}
 
 
@@ -448,7 +450,7 @@ def add_group(scene, objs=(), name="Atlas", **settings):
         name = f"{base} {n}"
     g = scene.reso_atlas_groups.add()
     g.name, g.uid = name, uuid.uuid4().hex[:12]
-    for k in ("size", "padding", "merge"):
+    for k in ("size", "padding", "merge", "collide"):
         setattr(g, k, settings.get(k, getattr(old, k) if old else getattr(g, k)))
     scene.reso_atlas_group_index = len(scene.reso_atlas_groups) - 1
     for o in objs:
@@ -644,6 +646,9 @@ def _draw_group(layout, s, g):
     col.prop(g, "size")
     col.prop(g, "padding")
     col.prop(g, "merge")
+    sub = col.row()
+    sub.enabled = g.merge
+    sub.prop(g, "collide")
     col.operator("resobuild.atlas_check", icon="VIEWZOOM")
     st = _status.get(g.uid)
     if not st:
@@ -662,6 +667,8 @@ def _draw_group(layout, s, g):
         box.label(text="A light map per material: those materials stay apart", icon="INFO")
     if st["merge"]:
         box.label(text=f"{st['merged']} object(s) merged into one mesh", icon="MESH_DATA")
+        if st["collide"]:
+            box.label(text="All of it collides", icon="MOD_PHYSICS")
         if st["hidden"]:
             box.label(text=f"{st['hidden']} hidden object(s) not sent")
     for title, key in (("Left out", "left"), ("Not atlased", "objects_left"), ("Not merged", "separate")):
@@ -690,6 +697,11 @@ ResoAtlasGroup = type("ResoAtlasGroup", (bpy.types.PropertyGroup,), {
             description="Send the group's objects as one mesh with one renderer: the fewest draw calls. Resonite then "
                         "culls the group as one piece, and its items can't be moved one by one there. Best for one "
                         "area, like a room or a shelf"),
+        "collide": P.BoolProperty(
+            name="Merged Collider", default=False,
+            description="Give the merged mesh a MeshCollider over all of it, whatever each object's Collider setting. "
+                        "Off: only objects whose Collider is Mesh collide. Objects with a Box collider stay apart either "
+                        "way"),
     }})
 
 _classes = (ResoAtlasGroup, RESOBUILD_OT_atlas_group_add, RESOBUILD_OT_atlas_group_remove,
