@@ -222,12 +222,30 @@ class DrySyncer(sync.Syncer):
     def sync_object(self, obj, uid, parent_slot_id, parent_world, mat_uids, depsgraph, force):
         first = len(self.jobs)
         sid = super().sync_object(obj, uid, parent_slot_id, parent_world, mat_uids, depsgraph, force)
-        cost = self.costs[obj.name] = ObjectCost(obj.name, sync.is_active(obj))
+        cost = self._cost(obj.name, sync.is_active(obj), first, mat_uids, obj.matrix_world.median_scale)
+        light = lamps.live_light(obj)
+        if light:
+            cost.lights, cost.shadow_lights = 1, int(light["shadows"])
+        return sid
+
+    def sync_merged(self, plan, mat_uids, depsgraph, force):
+        """A merged atlas group counts as one object, named after its slot."""
+        first = len(self.jobs)
+        sid = super().sync_merged(plan, mat_uids, depsgraph, force)
+        if sid is not None:
+            self._cost(f"{plan.name} (merged)", True, first, mat_uids, 1.0)
+        return sid
+
+    def _cost(self, name, active, first, mat_uids, scale) -> ObjectCost:
+        """What the jobs queued from `first` on cost, as one object's."""
+        cost = self.costs[name] = ObjectCost(name, active)
         for job in self.jobs[first:]:
             cost.colliders += bool(job.box) + bool(job.data and job.kind == "mesh")
             if not job.data:
                 continue
             cost.meshes[job.data.digest] = len(job.data.payload)
+            if job.collider is not None:
+                cost.meshes[job.collider.digest] = len(job.collider.payload)
             for data, _ in job.lods:
                 cost.meshes[data.digest] = len(data.payload)
             if job.collision_only:
@@ -239,11 +257,8 @@ class DrySyncer(sync.Syncer):
                 cid = self.material(m, mat_uids.get(m, "default"))
                 cost.textures |= self.material_textures.get(cid, set())
             for m, per_metre in zip(job.mats, uv_density(job.data)):
-                self._note_use(m, mat_uids, per_metre / max(obj.matrix_world.median_scale, 1e-9))
-        light = lamps.live_light(obj)
-        if light:
-            cost.lights, cost.shadow_lights = 1, int(light["shadows"])
-        return sid
+                self._note_use(m, mat_uids, per_metre / max(scale, 1e-9))
+        return cost
 
 
 def uv_density(data) -> list[float]:
