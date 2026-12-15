@@ -332,7 +332,8 @@ if bpy is not None:
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
         from . import (assets, diagnostics, lamps, lightbake, lightgroups, pan, scatter, stack, surface, vertexlight,
-                       viz, water)
+                       viz, water, worldview)
+        worldview.register()
         pan.register()
         lamps.register()
         lightbake.register()
@@ -350,6 +351,7 @@ if bpy is not None:
             bpy.utils.register_class(c)
         bpy.utils.register_class(lightgroups.RESOBUILD_PT_light)  # children of the panel above
         bpy.utils.register_class(diagnostics.RESOBUILD_PT_diagnostics)
+        bpy.utils.register_class(worldview.RESOBUILD_PT_world)
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
         bpy.app.handlers.load_post.append(_on_load)
         from . import sync as _sync
@@ -366,7 +368,8 @@ if bpy is not None:
             bpy.app.handlers.load_post.remove(_on_load)
         if bpy.app.timers.is_registered(_auto_tick):
             bpy.app.timers.unregister(_auto_tick)
-        from . import diagnostics, lamps, lightbake, lightgroups, vertexlight
+        from . import diagnostics, lamps, lightbake, lightgroups, vertexlight, worldview
+        bpy.utils.unregister_class(worldview.RESOBUILD_PT_world)
         bpy.utils.unregister_class(diagnostics.RESOBUILD_PT_diagnostics)
         bpy.utils.unregister_class(lightgroups.RESOBUILD_PT_light)
         for c in reversed(_classes):
@@ -376,6 +379,7 @@ if bpy is not None:
         vertexlight.unregister()
         lightbake.unregister()
         lamps.unregister()
+        worldview.unregister()
         from . import assets, pan, scatter, stack, surface, viz, water
         pan.unregister()
         viz.unregister()

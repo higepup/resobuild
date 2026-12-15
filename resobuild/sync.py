@@ -47,7 +47,7 @@ import uuid
 import bpy
 from mathutils import Matrix
 
-from . import convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat, vertexlight
+from . import convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat, vertexlight, worldview
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, i as i32, ref, uri
 from .reconnect import tag as _tag, val as _val
 
@@ -212,7 +212,8 @@ def synced_objects(collection, view_layer=None) -> list:
     """Objects a sync of `collection` sends as slots: those in it and in its child collections, skipping child
     collections excluded from the view layer or disabled for render (and everything under them), like the
     `RB Assets` scatter sources. Such objects can still be instanced by a scatter layer; they just get no slot of
-    their own. The synced collection itself always counts, even when excluded: picking it is explicit."""
+    their own. The synced collection itself always counts, even when excluded: picking it is explicit. Stand-ins of
+    the Resonite World collection (worldview) are never sent: they show what is already in the world."""
     if view_layer is None:
         view_layer = getattr(bpy.context, "view_layer", None)
     lc = _find_layer_collection(view_layer.layer_collection, collection) if view_layer is not None else None
@@ -220,13 +221,13 @@ def synced_objects(collection, view_layer=None) -> list:
 
     def walk(col, lc):
         for o in col.objects:
-            if o not in seen:
+            if o not in seen and not worldview.is_world(o):
                 seen.add(o)
                 out.append(o)
         lcs = {c.collection: c for c in lc.children} if lc is not None else {}
         for ch in col.children:
             clc = lcs.get(ch)
-            if ch.hide_render or (clc is not None and clc.exclude):
+            if ch.hide_render or (clc is not None and clc.exclude) or ch.get(worldview.MARKER):
                 continue
             walk(ch, clc)
 
