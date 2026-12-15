@@ -20,6 +20,8 @@ MEMBERS = {"URL", "FilterMode", "Uncompressed", "DirectLoad", "WrapModeU", "Wrap
            # PBS_MultiUV_Metallic (baked light)
            "AlbedoUV", "EmissiveColor", "EmissiveMap", "EmissionMapUV", "OcclusionMap", "OcclusionMapUV", "AlphaHandling",
            "AlphaClip", "SpecularColor",
+           # PBS_VertexColorMetallic (baked vertex light)
+           "VertexColorTarget", "VertexColorInterpolationSpace",
            # Light
            "LightType", "Intensity", "Color", "Range", "SpotAngle", "ShadowType",
            # Panner2D (scrolling textures)
@@ -35,6 +37,7 @@ class FakeWorld:
         self.ids = itertools.count(1)
         self.fail_next_batch = False
         self.imports = []  # every import message (header only), in order
+        self.payloads = []  # and its binary payload (None without one)
 
     def node(self, sid, depth, comps):
         s = self.slots[sid]
@@ -146,6 +149,7 @@ class FakeLink(rlink.Link):
 
     def pipeline(self, items, window=16):
         WORLD.imports.extend(msg for msg, _ in items)
+        WORLD.payloads.extend(p for _, p in items)
         return [{"success": True, "assetURL": f"local://fake/{next(WORLD.ids)}"} for _ in items]
 
     def component_members(self, type_name):
