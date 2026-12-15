@@ -14,7 +14,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fakeworld import URL, WORLD, sync  # noqa: E402
 import resobuild  # noqa: E402
-from resobuild import convert, diagnostics as diag, lightbake, lightgroups  # noqa: E402
+from resobuild import convert, diagnostics as diag, lightbake, lightgroups, vertexlight  # noqa: E402
 
 failures = []
 
@@ -238,6 +238,16 @@ for limited in (False, True):
 empty = bpy.data.collections.new("Empty")
 scene.collection.children.link(empty)
 check("an empty collection is fine", diag.summary(diag.analyze(empty))["textures"] == (0, 0))
+
+# light in the vertex colours: no light textures, a larger mesh
+lit = cube("Lit", material("LitTex", (64, 64)), 50)
+plain = diag.summary(diag.analyze(scene.collection), {"Lit"})
+vertexlight.bake(bpy.context, [lit], 1, log=lambda m: None)
+now = diag.summary(diag.analyze(scene.collection), {"Lit"})
+check("a vertex-lit object reports no baked textures", now["kinds"]["Baked light"] == (0, 0)
+      and now["kinds"]["Baked occlusion"] == (0, 0) and now["textures"] == plain["textures"]
+      and now["kinds"]["Textures"][0] == 1, now["kinds"])
+check("and a larger mesh, with its colours", now["meshes"][1] > plain["meshes"][1], (plain["meshes"], now["meshes"]))
 
 resobuild.unregister()
 resobuild.register()
