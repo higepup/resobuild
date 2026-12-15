@@ -38,7 +38,7 @@ DEPTH = 4                 # levels under an item read for its renderers, lights 
 NEAR = 1.0                # metres: a stand-in whose slot id is gone takes a slot with its name this close
 READBACK_DELAY = 0.25     # seconds between sending moves and reading them back
 SYSTEM_NAMES = {"Assets", "Roles", "__TEMP", "Undo Manager"}
-MARKER = "rb_world"       # ID property: "item" on a stand-in, "part" on its lamps; True on the collection
+MARKER = "rb_world"       # ID property: "item" on a stand-in, "part" on its lamps and data; True on the collection
 
 PROCEDURAL = {"BoxMesh", "SphereMesh", "IcoSphereMesh", "QuadMesh", "GridMesh", "CylinderMesh", "ConeMesh",
               "CapsuleMesh", "TorusMesh", "RingMesh"}
@@ -572,6 +572,7 @@ def build_mesh(item: Item, finder: Images | None, name: str):
         for f in faces:
             f.material_index = mats.index(mat)
     me = bpy.data.meshes.new(name)
+    me[MARKER] = "part"
     bm.to_mesh(me)
     bm.free()
     for m in mats:
@@ -608,6 +609,7 @@ def _make_lamps(obj, item: Item, coll):
     for k, lamp in enumerate(item.lamps):
         kind = {"Directional": "SUN", "Spot": "SPOT"}.get(lamp.kind, "POINT")
         data = bpy.data.lights.new(f"{obj.name} light {k + 1}", kind)
+        data[MARKER] = "part"
         data.color = lamp_colour(lamp)
         data.energy = lamp_power(lamp)
         if kind == "SPOT":

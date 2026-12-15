@@ -173,7 +173,8 @@ if bpy is not None:
         _scatter.note_updates(depsgraph)  # spacing follows the size of the scattered objects
         if _auto["busy"] or not getattr(scene, "reso_auto", False):
             return
-        if not any(isinstance(u.id, _RELEVANT) for u in depsgraph.updates):
+        # the Resonite World collection's stand-ins are never synced: a fetch or a move there needs no sync
+        if not any(isinstance(u.id, _RELEVANT) and not u.id.original.get("rb_world") for u in depsgraph.updates):
             # hiding with the eye icon only sends a scene update: sync when viewport visibility changed
             vis = _sync.visibility_signature(scene)
             if vis == _auto.get("vis"):
