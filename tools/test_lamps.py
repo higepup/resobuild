@@ -8,6 +8,7 @@ import sys
 
 import bpy
 import numpy as np
+from mathutils import Vector
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fakeworld import URL, WORLD, sync  # noqa: E402
@@ -177,6 +178,33 @@ run()
 check("a hidden lamp's slot is off", not WORLD.slots[WORLD.slots[comps("Light")[0]["slot"]]["parent"]]["isActive"])
 lamp.hide_render = False
 lamp.data.type = "POINT"
+lamp = bpy.data.objects["Lamp"]
+
+# its range: in metres in the world, whatever the lamp's scale (Resonite multiplies Range by the slot's scale)
+lamp.data.reso_light_range, lamp.scale = 3, (2, 2, 2)
+bpy.context.view_layer.update()
+run()
+check("a scaled lamp's range is divided by its scale", abs(comps("Light")[0]["members"]["Range"]["value"] - 1.5) < 1e-4,
+      comps("Light")[0]["members"]["Range"])
+pts = lamps.range_lines(lamp)
+dist = np.linalg.norm(pts - np.array(lamp.matrix_world.translation), axis=1)
+check("a point lamp's range is drawn as a sphere of its range", len(pts) and np.allclose(dist, 3, atol=1e-4), dist.min())
+lamp.data.type, lamp.data.spot_size, lamp.rotation_euler = "SPOT", math.radians(60), (0.4, 0.2, 0)
+bpy.context.view_layer.update()
+lamp = bpy.data.objects["Lamp"]
+pts = lamps.range_lines(lamp)
+rel = pts - np.array(lamp.matrix_world.translation)
+dist = np.linalg.norm(rel, axis=1)
+down = np.array(lamp.matrix_world.to_3x3().normalized() @ Vector((0, 0, -1)))
+cosang = (rel[dist > 1e-6] @ down) / dist[dist > 1e-6]
+check("a spot's range is drawn as a cone of its angle, no further than its range",
+      dist.max() < 3 + 1e-4 and abs(dist.max() - 3) < 1e-4 and cosang.min() > math.cos(math.radians(30)) - 1e-4,
+      (dist.max(), cosang.min()))
+lamp.data.reso_light_mode = "BAKED"
+check("a Baked Only lamp draws no range", not len(lamps.range_lines(lamp)))
+lamp.data.reso_light_mode = "LIVE"
+lamp.data.type, lamp.scale, lamp.rotation_euler = "POINT", (1, 1, 1), (0, 0, 0)
+bpy.context.view_layer.update()
 lamp = bpy.data.objects["Lamp"]
 lamp.data.reso_light_range = 0
 
