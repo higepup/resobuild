@@ -107,6 +107,11 @@ excluded from the view layer.
 **`vertexlight`**: baked light in the meshes' vertex colours (the Vertex Colours layout). See
 [Baked lighting](#baked-lighting).
 
+**`atlas`**: texture atlas groups, their settings, operators and panel, and what sync makes of them: the plan of
+each group, UVs moved into the atlas, merged meshes. See [Texture atlases](#texture-atlases).
+
+**`atlaspack`**: atlas packing and pixels (pure numpy).
+
 **`lamps`**: Blender lamps as Resonite lights. See [Lamps](#lamps).
 
 **`viz`**: visualisation. Per-layer snapshots from each Generate, thumbnails, and the GPU terrain overlay with a
@@ -150,10 +155,11 @@ The world is the source of truth. Every slot ResoBuild owns carries a tag:
 | `rb:root` | `ResoBuild: <collection>` at the world root | |
 | `rb:assets`, `rb:textures`, `rb:materials`, `rb:meshes` | `Assets` and its three folders | |
 | `rb:tex:<file hash>:<P\|B>[C][Z][7]` | one per texture (P = Point, B = Bilinear, C = clamped edges: blend colour maps and small baked maps; Z = point filtered but compressed: baked maps; 7 = BC7 asked for: baked light) | `StaticTexture2D`, and `Texture2DAssetMetadata` when Resonite converts it |
-| `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`) | `PBS_Metallic`, `UnlitMaterial`, `PBS_ColorSplatMetallic` or, for a material with baked light (uid `<material uid>l<hash>`), `PBS_MultiUV_Metallic` |
+| `rb:mat:<material uid>:<hash>` | one per Blender material; one per blended layer set (uid `<object uid>b<hash>`); one per atlas page (uid `<group uid>a<kind><page>`) | `PBS_Metallic`, `UnlitMaterial`, `PBS_ColorSplatMetallic` or, for a material with baked light (uid `<material uid>l<hash>`), `PBS_MultiUV_Metallic` |
 | `rb:pan:<settings hash>` | `Scroll`, child of a material whose texture scrolls | `Panner2D` |
 | `rb:mesh:<mesh hash>` | one per distinct mesh | `StaticMesh` |
 | `rb:obj:<object uid>:<config hash>:<transform>` | one per Blender object, nested by parenting | `MeshRenderer` (`SkinnedMeshRenderer` with blendshapes), `MeshCollider` or `BoxCollider` |
+| `rb:atlas:<group uid>:<hash>` | the merged objects of an atlas group with Merge Meshes, child of the root | `MeshRenderer`, `MeshCollider` |
 | `rb:chunk:<i_j>:<hash>` | child of a chunked object, one per chunk | `MeshRenderer`, `MeshCollider`, `LODGroup` |
 | `rb:lod:<n>` | child of a chunk, LOD level 1 or 2 | `MeshRenderer` |
 | `rb:light:<settings hash>` | `Light`, child of a lamp's slot | `Light` |
@@ -325,6 +331,83 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
     the vertex light. Their materials have other IDs (`v`/`n` instead of `l`/`m`), so the old ones are replaced and
     collected. The group shows "bake again" while the objects don't have its layout's light.
 
+### Texture atlases
+
+**Atlas groups** put the textures of some objects together at sync, so Resonite has fewer textures, materials and draw
+calls. Blender's meshes, UVs, materials and images are never changed: the atlas only exists in what sync sends.
+
+- **Groups** work like light groups: `Scene.reso_atlas_groups` holds each group's name, uid and settings (Page Size,
+  Padding, Merge Meshes); `Object.reso_atlas_group` names the group by uid. Terrain, scatter, water and colliders can't
+  join (`atlas.can_atlas`). The panel (Texture Atlases) shows what the last sync, Analyze or **Check** worked out
+  (`atlas._status`, plain values per group): materials atlased, pages and their sizes, textures and estimated video
+  memory before and after, what is left out and why, what is merged.
+- **Kinds.** Each combination that needs its own material settings has its own atlas: lit or unlit, Closest or
+  Linear, opaque, cutout or transparent. An atlas has one or more pages; each page is one material
+  (`atlas.AtlasMaterial`, uid `<group uid>a<L|U><P|B><O|C|A><page>`, white colour) with one texture.
+- **What goes in.** Every material of the members, as a rect: its texture at its own size with the material's colour
+  multiplied in (in linear light, as the shader does: `atlaspack.tinted`), or for a material without a texture a 4 px
+  swatch of its colour, whose faces get every UV in its middle. A swatch goes in the Closest atlas of its kind when
+  there is one. Identical (texture content, colour) pairs share one rect. `convert.material_info` gives textured
+  materials a white colour apart from the alpha, so in practice the alpha of transparent and cutout materials is what
+  gets multiplied in.
+- **Left out**, keeping their own texture and material (the panel says why): textures whose UVs leave 0-1 by more
+  than 0.001 on any member's faces in the evaluated mesh (the texture repeats; one member is enough, so a material is
+  atlased everywhere in the group or nowhere); scrolling materials; textures larger than a page. The UV bounds are
+  kept per object while change tracking says it wasn't edited (`atlas.uv_bounds`).
+- **Packing** (`atlaspack`, no Blender imports). Every texture keeps its size and goes on whole pixels, at a position
+  that is a multiple of 4 (BC blocks), in a cell with at least Padding pixels on every side (default 4; Closest
+  atlases use half, but the start rounds up to 4, so their gutter is 4 too). The whole cell is filled by stretching
+  the texture's edge pixels, so bilinear filtering and the first two mipmap levels never reach a neighbour. Cells go
+  in tallest first, each as low and then as far left as it fits (skyline); a few page widths are tried and the
+  smallest area kept. A page is as small as its contents, in steps of 4 pixels (not a power of two). What doesn't fit
+  on one page of Page Size goes on another page: **pages, not downscaling**, so pixel art stays exact. Opaque pages get
+  alpha 255 everywhere, so Resonite compresses Linear ones as BC1; Closest pages go uncompressed like any Closest
+  texture.
+- **At sync** `atlas.build()` makes a `Plan` per group with members in the collection. `Plan.remap()` runs on the
+  converted mesh, after `lightbake.mark_baked_only`: atlased triangles get their UVs clamped to 0-1 and moved into
+  their rect, `u' = (x + u * w) / W`. Blender and Resonite both have V = 0 at the bottom and pages are stored bottom
+  row first like Blender images, so nothing is flipped, and a Closest texel (i, j) of a texture is texel (x + i, y + j)
+  of the page. Vertices shared by faces of different rects are split. The faces' submesh code becomes
+  `atlas.code(k, slot, only)` (from 2^20), which `Syncer._mats` turns into atlas material k or its baked version.
+  Original materials no object shows as themselves any more aren't sent.
+- **Change tracking and content addressing.** Pages are PNGs from `convert.png_file`, tagged by content like any
+  texture, so an unchanged page isn't sent again. Atlas materials are addressed by uid and updated in place. The plan's
+  digest (Page Size, Padding, every material's rect and page) is in each member's settings fingerprint. So joining or
+  leaving, a texture's size, filter or kind, or a material starting to repeat rebuilds the members; a pixel or colour
+  edit that leaves every rect in place only sends the new page and updates its material.
+- **Baked light.** The atlas only happens at sync. Bakes read the original textures through the original UVs, and the
+  lightmap is UV1, which the atlas doesn't touch: light maps stay valid with or without an atlas, and making or
+  deleting a group needs no new bake.
+  - A shared map (Packed, Same as Texture): the baked version of an atlas page is `PBS_MultiUV_Metallic` with the page
+    as albedo on UV0 and the bake's maps on UV1, one per page and bake.
+  - One Map per Material: each original material has its own maps, so its faces get a baked material of their own
+    (uid from the page, the original material and the bake) that still shows the page: fewer textures, not fewer
+    materials. The panel says so.
+  - Vertex Colours: `PBS_VertexColorMetallic` uses its albedo texture as `EmissiveMap`; that is the page, so atlased
+    vertex-lit materials share one material per page.
+  - Faces with baked light only (`lightbake.ONLY`) get the page's `PBS_MultiUV_Specular` / `PBS_VertexColorSpecular`.
+- **Merge Meshes** (on by default). The members become one slot under the root, tagged `rb:atlas:<group uid>:<hash>`
+  and called `<group> (merged)`, at the root's origin: the mesh is in the root's space, the space top-level objects'
+  transforms are in (each member's world transform applied, mirrored members turned round). One `MeshRenderer` with a
+  submesh per material (atlas pages and left-out materials), and a `MeshCollider` when a member has a mesh collider:
+  from those members only, as a mesh of its own when not every member has one. Members get no slots; their children go
+  under the next slot up. Turning Merge off brings the members' slots back, and garbage collection removes the merged
+  slot. Resonite culls the merged group as one piece and its items can't be moved one by one there, so a group is best
+  one area (a room, a shelf).
+  - Not merged, and reported: objects with shape keys, chunked objects, box colliders, a light map per material, and
+    objects from another bake than most members (one mesh has one UV1 layout: its members share one light map, or one
+    vertex-light bake, or have none). Hidden members are left out of the mesh and get no slot.
+  - The merged slot has a change-tracking entry of its own: it is reused when no member was edited or moved and the
+    plan is the same. Otherwise the whole mesh is sent again, since the members' transforms are in it.
+- **Diagnostics.** `DrySyncer` runs the same code: pages count once each, and a merged group is one object
+  (`<group> (merged)`) with one renderer.
+- **Numbers** (`test_atlas.py`): 12 props, each with its own 64 px texture (6 Closest, 6 Linear): 12 textures become
+  2 pages and 12 materials 2; 12 draw calls become 2 with Merge Meshes (12 without), 12 renderers 1. Video memory goes
+  from 0.15 to 0.19 MB: each 64 px texture takes a 72 px cell with its padding. Smaller textures pay more (16 px takes
+  24 px), so the atlas is for draw calls and materials, not memory.
+- Checked against the fake world only. How it looks, bleeding at far mipmap levels (from level 3 on, neighbours mix
+  whatever the padding), pages that aren't powers of two and culling of merged groups need a live world.
+
 ### Lamps
 
 A lamp's `reso_light_mode` is *Baked Only* (default), *Live* or *Avatars and Props*. The last two create a Resonite
@@ -466,7 +549,7 @@ Converting a large mesh is the expensive part of a sync, so unchanged objects ar
   - the object wasn't edited after this collection's last sync, and this isn't Rebuild all. Edit marks are never
     cleared, so syncing collection A doesn't hide an edit that collection B still has to send;
   - its settings fingerprint matches: object type, `_col` name, collider, chunk size, LOD levels, cull
-    threshold, material slot names, scatter mode and source collection;
+    threshold, material slot names, scatter mode and source collection, and its atlas group's layout;
   - the world still holds exactly the object, chunk, LOD and instance tags it sent;
   - all its mesh assets and materials still exist and none of its materials was replaced.
 
@@ -909,5 +992,8 @@ None known.
 - **Resonite World stand-ins are approximate.** Imported meshes show as collider boxes or markers, only the first
   material counts, particle effects and text aren't shown, cloud pictures only when Resonite's folders hold the
   original file.
-- **Not built (ideas from the original plan):** texel-density UV tools for props, a palette / atlas manager,
+- **Atlases don't save video memory by themselves.** Each texture's padding adds pixels, the more the smaller the
+  texture; they save textures, materials and draw calls. Materials whose textures repeat stay out, and a merged group
+  is culled as one piece.
+- **Not built (ideas from the original plan):** texel-density UV tools for props, a palette manager,
   spawn points, lights and other Resonite extras, and offline package export.
