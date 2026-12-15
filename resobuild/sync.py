@@ -1279,11 +1279,12 @@ class Syncer:
 
     def sync_merged(self, plan, mat_uids, depsgraph, force):
         """One slot for the merged members of an atlas group (Merge Meshes): one mesh in the root's space, one renderer
-        with a submesh per material, and a MeshCollider from the members that have one."""
+        with a submesh per material, and a MeshCollider from the members that have one (all of them with the group's
+        Merged Collider)."""
         objs = plan.merged
         key = f"atlas:{plan.uid}"
         uids = [convert.setting(o, "reso_uid", "") for o in objs]
-        settings = [plan.digest]
+        settings = [plan.digest, plan.collide]
         for o in objs:  # also brings their baked materials up to date
             settings.append([self._object_settings(o, mat_uids, False)[0],
                              [round(v, 6) for row in o.matrix_world for v in row]])
@@ -1321,7 +1322,7 @@ class Syncer:
             a.tri_mat = lut[np.searchsorted(codes, a.tri_mat)]
             a = atlas.to_world(a, convert.to_reso_matrix(o.matrix_world))
             parts.append(a)
-            if str(convert.setting(o, "reso_collider", "none")).lower() == "mesh":
+            if plan.collide or str(convert.setting(o, "reso_collider", "none")).lower() == "mesh":
                 colliders.append(a)
         if not parts:
             self.atlas_live.discard(plan.uid)

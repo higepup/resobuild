@@ -337,7 +337,7 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
 calls. Blender's meshes, UVs, materials and images are never changed: the atlas only exists in what sync sends.
 
 - **Groups** work like light groups: `Scene.reso_atlas_groups` holds each group's name, uid and settings (Page Size,
-  Padding, Merge Meshes); `Object.reso_atlas_group` names the group by uid. Terrain, scatter, water and colliders can't
+  Padding, Merge Meshes, Merged Collider); `Object.reso_atlas_group` names the group by uid. Terrain, scatter, water and colliders can't
   join (`atlas.can_atlas`). The panel (Texture Atlases) shows what the last sync, Analyze or **Check** worked out
   (`atlas._status`, plain values per group): materials atlased, pages and their sizes, textures and estimated video
   memory before and after, what is left out and why, what is merged.
@@ -392,7 +392,9 @@ calls. Blender's meshes, UVs, materials and images are never changed: the atlas 
   and called `<group> (merged)`, at the root's origin: the mesh is in the root's space, the space top-level objects'
   transforms are in (each member's world transform applied, mirrored members turned round). One `MeshRenderer` with a
   submesh per material (atlas pages and left-out materials), and a `MeshCollider` when a member has a mesh collider:
-  from those members only, as a mesh of its own when not every member has one. Members get no slots; their children go
+  from those members only, as a mesh of its own when not every member has one. With the group's **Merged Collider**
+  (off by default) every merged member collides, whatever its own Collider setting, and the collider is the render
+  mesh itself, so a room needs one switch rather than a setting per object. Box-collider members stay apart either way. Members get no slots; their children go
   under the next slot up. Turning Merge off brings the members' slots back, and garbage collection removes the merged
   slot. Resonite culls the merged group as one piece and its items can't be moved one by one there, so a group is best
   one area (a room, a shelf).
