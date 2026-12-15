@@ -126,7 +126,7 @@ def register():
         name="Live Strength", default=1.0, min=0.0, soft_max=4.0,
         description="Brightness of the light in Resonite; the bake isn't affected")
     L.reso_light_range = P.FloatProperty(
-        name="Range", default=0.0, min=0.0, unit="LENGTH",
+        name="Range", default=1.0, min=0.0, unit="LENGTH",
         description="How far the light reaches in Resonite (0: from the lamp's power)")
     L.reso_light_shadows = P.BoolProperty(
         name="Shadows", default=False,

@@ -150,6 +150,10 @@ lamp.data.reso_light_mode = "LIVE"
 stats, notes = run()
 light = comps("Light")
 check("Live makes a light", len(light) == 1 and not notes and stats.get("lights changed") == 1, (stats, notes))
+check("its range is 1 m by default", light[0]["members"]["Range"]["value"] == 1, light[0]["members"]["Range"])
+lamp.data.reso_light_range = 0  # automatic, from the lamp's power
+stats, notes = run()
+light = comps("Light")
 m = light[0]["members"]
 check("its colour is sRGB", abs(m["Color"]["value"]["g"] - 0.7354) < 1e-3 and m["Color"]["value"]["r"] == 1)
 d, r = 2.0, m["Range"]["value"]
