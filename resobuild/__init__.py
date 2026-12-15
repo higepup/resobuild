@@ -332,14 +332,15 @@ if bpy is not None:
         _prop(T.Material, "reso_cutout", BoolProperty(name="Cutout", description="Alpha clip at 0.5"))
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
-        from . import (assets, diagnostics, lamps, lightbake, lightgroups, pan, scatter, stack, surface, vertexlight,
-                       viz, water, worldview)
+        from . import (assets, atlas, diagnostics, lamps, lightbake, lightgroups, pan, scatter, stack, surface,
+                       vertexlight, viz, water, worldview)
         worldview.register()
         pan.register()
         lamps.register()
         lightbake.register()
         vertexlight.register()
         lightgroups.register()
+        atlas.register()
         diagnostics.register()
         for c in assets.classes:
             bpy.utils.register_class(c)
@@ -351,6 +352,7 @@ if bpy is not None:
         for c in _classes:
             bpy.utils.register_class(c)
         bpy.utils.register_class(lightgroups.RESOBUILD_PT_light)  # children of the panel above
+        bpy.utils.register_class(atlas.RESOBUILD_PT_atlas)
         bpy.utils.register_class(diagnostics.RESOBUILD_PT_diagnostics)
         bpy.utils.register_class(worldview.RESOBUILD_PT_world)
         bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph)
@@ -369,13 +371,15 @@ if bpy is not None:
             bpy.app.handlers.load_post.remove(_on_load)
         if bpy.app.timers.is_registered(_auto_tick):
             bpy.app.timers.unregister(_auto_tick)
-        from . import diagnostics, lamps, lightbake, lightgroups, vertexlight, worldview
+        from . import atlas, diagnostics, lamps, lightbake, lightgroups, vertexlight, worldview
         bpy.utils.unregister_class(worldview.RESOBUILD_PT_world)
         bpy.utils.unregister_class(diagnostics.RESOBUILD_PT_diagnostics)
+        bpy.utils.unregister_class(atlas.RESOBUILD_PT_atlas)
         bpy.utils.unregister_class(lightgroups.RESOBUILD_PT_light)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
         diagnostics.unregister()
+        atlas.unregister()
         lightgroups.unregister()
         vertexlight.unregister()
         lightbake.unregister()
