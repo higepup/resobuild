@@ -44,8 +44,8 @@ COPYING = {"MIRROR", "ARRAY", "SOLIDIFY", "SCREW", "BUILD", "REMESH", "NODES"}
 # ------------------------------------------------------------------------------------------- what can be baked
 def can_bake(obj) -> bool:
     """Meshes ResoBuild doesn't generate itself (terrain, scatter and water have their own materials or no fixed
-    mesh), and that get a renderer."""
-    if obj.type != "MESH" or obj.library is not None or obj.data.library is not None or not len(obj.data.polygons):
+    mesh), and that get a renderer. Stand-ins of the Resonite World collection don't."""
+    if obj.get("rb_world") or obj.type != "MESH" or obj.library is not None or obj.data.library is not None or not len(obj.data.polygons):
         return False
     if obj.name.lower().endswith("_col") or any(m.name.startswith("ResoBuild") for m in obj.modifiers):
         return False
