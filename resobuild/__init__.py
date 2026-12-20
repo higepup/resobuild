@@ -43,6 +43,7 @@ if bpy is not None:
             for n in notes:
                 self.report({"WARNING"}, n)
             context.scene.reso_status = msg
+            context.scene.reso_status_notes = "\n".join(notes)
             self.report({"INFO"} if ok else {"ERROR"}, msg)
             return {"FINISHED"} if ok else {"CANCELLED"}
 
@@ -203,94 +204,58 @@ if bpy is not None:
             return 0.5   # edit/sculpt/paint mode: wait until back in Object mode
         _auto["busy"] = True
         try:
-            ok, msg, _ = run_sync(ctx)
+            ok, msg, notes = run_sync(ctx)
         finally:
             _auto["busy"] = False
             _auto["timer"] = False
         scene.reso_status = msg
+        scene.reso_status_notes = "\n".join(notes)
         if not ok:
             scene.reso_auto = False
             print("ResoBuild auto-sync stopped:", msg)
         return None
 
     # ------------------------------------------------------------------ UI
-    def _draw_materials(layout, context):
-        """Every material of the selected objects with its own settings; with several, a row above sets them all
-        and the list folds away."""
-        from . import convert, lightbake, pan
-        mats = _target_materials(context)
-        if len(mats) > 1:
-            col = layout.column(align=True)
-            col.label(text=f"All {len(mats)} materials", icon="MATERIAL")
-            row = col.row(align=True)
-            for key, label in _MATERIAL_SETTINGS:
-                able = [m for m in mats if key != "reso_pan" or convert.texture_node(m)]
-                on = bool(able) and all(getattr(m, key) for m in able)
-                op = row.operator("resobuild.material_setting", text=label, depress=on)
-                op.setting, op.value, op.source = key, not on, ""
-            if not lightbake.fold(layout, context.scene, "reso_show_materials", "Each material"):
-                return
-        for m in mats:
-            col = layout.column(align=True)
-            col.label(text=m.name, icon_value=layout.icon(m))
-            row = col.row(align=True)
-            for key, label in _MATERIAL_SETTINGS:
-                row.prop(m, key, text=label, toggle=True)
-            if m.reso_pan:
-                pan.draw(col, m)
-                if len(mats) > 1 and convert.texture_node(m):
-                    op = col.operator("resobuild.material_setting", text="Use this scroll for all", icon="DUPLICATE")
-                    op.setting, op.value, op.source = "reso_pan", True, m.name
-
     class RESOBUILD_PT_panel(bpy.types.Panel):
         bl_space_type = "VIEW_3D"
         bl_region_type = "UI"
         bl_category = "ResoBuild"
         bl_label = "ResoBuild"
 
+        def draw_header(self, context):
+            from . import ui
+            ui.header_icon(self.layout, _sync_failed(context.scene))
+
         def draw(self, context):
+            from . import lightbake, ui
             layout, scene = self.layout, context.scene
-            col = layout.column()
+            col = ui.section(layout, "Connection", "LINKED")
             col.prop(scene, "reso_url", text="Link")
             col.prop(scene, "reso_collection", text="Collection")
+            col = ui.section(layout, "Sync", "EXPORT")
             row = col.row(align=True)
+            row.scale_y = 1.4
             row.operator("resobuild.sync", icon="EXPORT").force = False
             row.operator("resobuild.sync", text="Rebuild all", icon="FILE_REFRESH").force = True
             col.prop(scene, "reso_auto", text="Auto-sync on edit")
-            col.operator("resobuild.add_terrain", icon="RNDCURVE")
             if scene.reso_status:
-                col.label(text=scene.reso_status)
-            obj = context.active_object
-            if obj:
-                box = layout.box()
-                box.label(text=obj.name, icon="OBJECT_DATA")
-                box.prop(obj, "reso_collider")
-                box.prop(obj, "reso_chunk")
-                if obj.reso_chunk > 0:
-                    r = box.row(align=True)
-                    r.prop(obj, "reso_lod")
-                    r.prop(obj, "reso_lod_cull")
-                box.operator("resobuild.pixel_setup", icon="TEXTURE")
-                _draw_materials(box, context)
-            if obj and obj.type in {"MESH", "CURVE"}:
-                from . import surface
-                surface.draw_brush(layout, obj)
-            if obj and obj.type == "MESH" and (obj.reso_surface.layers or obj.modifiers.get("ResoBuild Terrain")):
-                from . import stack
-                stack.draw(layout, obj)
-                from . import viz
-                viz.draw_panel(layout, context)
-                from . import surface
-                surface.draw(layout, obj)
-                row = layout.row(align=True)
-                row.operator("resobuild.add_scatter", icon="PARTICLES")
-                row.operator("resobuild.add_water", icon="MOD_OCEAN")
-                row = layout.row(align=True)
-                row.operator("resobuild.populate", icon="OUTLINER_OB_POINTCLOUD")
-                row.operator("resobuild.add_assets", icon="MESH_CONE")
-            if obj and obj.type == "MESH" and obj.reso_scatter.terrain is not None:
-                from . import scatter
-                scatter.draw(layout, obj)
+                if _sync_failed(scene):
+                    ui.warn(col, scene.reso_status)
+                else:
+                    col.label(text=scene.reso_status, icon="CHECKMARK")
+            notes = [n for n in scene.reso_status_notes.split("\n") if n]
+            if notes:
+                row = col.row()
+                row.alert = True
+                if lightbake.fold(row, scene, "reso_show_sync_notes", f"{len(notes)} warning(s) from the last sync"):
+                    box = col.box().column(align=True)
+                    for n in notes[:12]:
+                        box.label(text=n, icon="ERROR")
+                    if len(notes) > 12:
+                        box.label(text=f"... {len(notes) - 12} more (see the Info editor)")
+
+    def _sync_failed(scene):
+        return scene.reso_status.startswith("ResoniteLink:")
 
     _classes = (RESOBUILD_OT_sync, RESOBUILD_OT_pixel_setup, RESOBUILD_OT_material_setting,
                 RESOBUILD_OT_add_terrain, RESOBUILD_PT_panel)
@@ -313,6 +278,9 @@ if bpy is not None:
         _prop(T.Scene, "reso_show_materials", BoolProperty(name="Each Material", default=False,
               description="Show the settings of every material of the selected objects"))
         _prop(T.Scene, "reso_status", StringProperty(name="Status", options={"SKIP_SAVE"}))
+        _prop(T.Scene, "reso_status_notes", StringProperty(name="Sync Warnings", options={"SKIP_SAVE"}))
+        _prop(T.Scene, "reso_show_sync_notes", BoolProperty(name="Sync Warnings", default=True,
+              description="Show the warnings of the last sync"))
         _prop(T.Object, "reso_collider", EnumProperty(name="Collider", items=[
             ("none", "None", "No collider"),
             ("mesh", "Mesh", "MeshCollider from this mesh (use a simplified *_col object for complex meshes)"),
@@ -333,7 +301,7 @@ if bpy is not None:
         _prop(T.Material, "reso_alpha", BoolProperty(name="Transparent",
               description="Alpha blending; opacity is the Principled BSDF Alpha value"))
         from . import (assets, atlas, diagnostics, lamps, lightbake, lightgroups, pan, scatter, stack, surface,
-                       vertexlight, viz, water, worldview)
+                       ui, vertexlight, viz, water, worldview)
         worldview.register()
         pan.register()
         lamps.register()
@@ -351,7 +319,9 @@ if bpy is not None:
         water.register()
         for c in _classes:
             bpy.utils.register_class(c)
-        bpy.utils.register_class(lightgroups.RESOBUILD_PT_light)  # children of the panel above
+        for c in ui.PANELS:  # children of the panel above, in this order
+            bpy.utils.register_class(c)
+        bpy.utils.register_class(lightgroups.RESOBUILD_PT_light)
         bpy.utils.register_class(atlas.RESOBUILD_PT_atlas)
         bpy.utils.register_class(diagnostics.RESOBUILD_PT_diagnostics)
         bpy.utils.register_class(worldview.RESOBUILD_PT_world)
@@ -371,11 +341,13 @@ if bpy is not None:
             bpy.app.handlers.load_post.remove(_on_load)
         if bpy.app.timers.is_registered(_auto_tick):
             bpy.app.timers.unregister(_auto_tick)
-        from . import atlas, diagnostics, lamps, lightbake, lightgroups, vertexlight, worldview
+        from . import atlas, diagnostics, lamps, lightbake, lightgroups, ui, vertexlight, worldview
         bpy.utils.unregister_class(worldview.RESOBUILD_PT_world)
         bpy.utils.unregister_class(diagnostics.RESOBUILD_PT_diagnostics)
         bpy.utils.unregister_class(atlas.RESOBUILD_PT_atlas)
         bpy.utils.unregister_class(lightgroups.RESOBUILD_PT_light)
+        for c in reversed(ui.PANELS):
+            bpy.utils.unregister_class(c)
         for c in reversed(_classes):
             bpy.utils.unregister_class(c)
         diagnostics.unregister()

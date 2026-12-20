@@ -984,22 +984,39 @@ class RESOBUILD_PT_world(bpy.types.Panel):
     bl_parent_id = "RESOBUILD_PT_panel"
     bl_options = {"DEFAULT_CLOSED"}
 
+    def draw_header(self, context):
+        from . import ui
+        scene = context.scene
+        ui.header_icon(self.layout, scene.reso_world_status.startswith("ResoniteLink:"))
+
     def draw(self, context):
+        from . import ui
         layout, scene = self.layout, context.scene
         s = summary(scene)
-        row = layout.row(align=True)
+        col = ui.section(layout, "Fetch and Send", "WORLD")
+        row = col.row(align=True)
+        row.scale_y = 1.3
         row.operator("resobuild.world_fetch", icon="IMPORT")
         row.operator("resobuild.world_send", icon="EXPORT", text=f"Send Moves ({s['pending']})")
-        row = layout.row(align=True)
+        row = col.row(align=True)
         row.prop(scene, "reso_world_inactive", toggle=True)
         row.prop(scene, "reso_world_temporary", toggle=True)
         when = f", fetched {scene.reso_world_when}" if scene.reso_world_when else ""
-        layout.label(text=f"{s['items']} items, {s['unlocked']} unlocked, {s['pending']} pending{when}")
+        col.label(text=f"{s['items']} items, {s['unlocked']} unlocked, {s['pending']} pending{when}")
         if scene.reso_world_status:
-            layout.label(text=scene.reso_world_status)
+            if scene.reso_world_status.startswith("ResoniteLink:"):
+                ui.warn(col, scene.reso_world_status)
+            else:
+                col.label(text=scene.reso_world_status, icon="CHECKMARK")
+        if s["gone"]:
+            row = col.row()
+            row.alert = True
+            row.label(text=f"{s['gone']} item(s) gone from the world", icon="GHOST_DISABLED")
+            row.operator("resobuild.world_clear_gone", icon="TRASH")
         objs = sorted(standins(scene), key=lambda o: (o.reso_world.hide, o.name.lower()))
         if not objs:
             return
+        layout = ui.section(layout, "Items", "OUTLINER")
         layout.prop(scene, "reso_world_filter", text="", icon="VIEWZOOM")
         text = scene.reso_world_filter.lower()
         shown = [o for o in objs if text in o.name.lower()]
@@ -1014,13 +1031,10 @@ class RESOBUILD_PT_world(bpy.types.Panel):
             row.prop(w, "in_bake", text="", icon="LIGHT_SUN" if w.in_bake else "SHADING_BBOX", emboss=False)
         if len(shown) > scene.reso_world_rows:
             col.label(text=f"... {len(shown) - scene.reso_world_rows} more")
-        row = layout.row()
-        row.prop(scene, "reso_world_rows")
-        if s["gone"]:
-            row.operator("resobuild.world_clear_gone", icon="TRASH")
+        layout.prop(scene, "reso_world_rows")
         obj = context.active_object
         if obj is not None and obj.get(MARKER) == "item":
-            box = layout.box().column(align=True)
+            box = self.layout.box().column(align=True)
             w = obj.reso_world
             box.label(text=w.slot_name[:60] or obj.name, icon="WORLD")
             box.label(text=f"{w.kind}, {w.bl_rna.properties['status'].enum_items[w.status].name}")

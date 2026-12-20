@@ -608,11 +608,16 @@ class RESOBUILD_PT_atlas(bpy.types.Panel):
     bl_parent_id = "RESOBUILD_PT_panel"
     bl_options = {"DEFAULT_CLOSED"}
 
+    def draw_header(self, context):
+        from . import ui
+        n = sum(1 for g in context.scene.reso_atlas_groups if _issues(_status.get(g.uid)))
+        ui.header_icon(self.layout, n, str(n))
+
     def draw(self, context):
         layout, s, obj = self.layout, context.scene, context.active_object
         g = active(s)
         if g is None:
-            layout.label(text="Objects in an atlas group share their textures")
+            layout.label(text="Objects in an atlas group share their textures", icon="INFO")
             layout.operator("resobuild.atlas_group_add", text="New Group from Selected", icon="ADD")
             return
         row = layout.row()
@@ -624,59 +629,73 @@ class RESOBUILD_PT_atlas(bpy.types.Panel):
             own = group_of(s, obj)
             if own is not None and own.uid != g.uid:
                 row = layout.row()
-                row.label(text=f"{obj.name} is in {own.name}")
+                row.label(text=f"{obj.name} is in {own.name}", icon="INFO")
                 row.operator("resobuild.atlas_group_objects", text="Show").action = "SHOW"
         _draw_group(layout, s, g)
 
 
+_ISSUES = (("Left out", "left", "keep their own texture"), ("Not atlased", "objects_left", "keep their own materials"),
+           ("Not merged", "separate", "stay separate objects"))
+
+
+def _issues(st) -> int:
+    """How many things in a group's status are left out of the atlas or the merge."""
+    return sum(len(st[k]) for _, k, _ in _ISSUES) if st else 0
+
+
 def _draw_group(layout, s, g):
+    from . import ui
     objs = members(s, g)
-    row = layout.row(align=True)
+    col = ui.section(layout, "Objects", "OUTLINER_OB_GROUP_INSTANCE")
+    row = col.row(align=True)
     for action, text in (("ADD", "Add"), ("REMOVE", "Remove"), ("SELECT", "Select")):
         row.operator("resobuild.atlas_group_objects", text=text).action = action
-    if objs and lightbake.fold(layout, s, "reso_show_atlas_objects", f"{len(objs)} object(s)"):
-        col = layout.column(align=True)
+    if objs and lightbake.fold(col, s, "reso_show_atlas_objects", f"{len(objs)} object(s)"):
+        sub = col.column(align=True)
         for o in objs:
-            row = col.row(align=True)
+            row = sub.row(align=True)
             op = row.operator("resobuild.atlas_group_objects", text=o.name, emboss=False)
             op.action, op.object = "SELECT", o.name
             op = row.operator("resobuild.atlas_group_objects", text="", icon="X", emboss=False)
             op.action, op.object = "REMOVE", o.name
-    col = layout.column()
+    col = ui.section(layout, "Settings", "PREFERENCES")
     col.prop(g, "size")
     col.prop(g, "padding")
     col.prop(g, "merge")
     sub = col.row()
     sub.enabled = g.merge
     sub.prop(g, "collide")
-    col.operator("resobuild.atlas_check", icon="VIEWZOOM")
+    row = col.row()
+    row.scale_y = 1.2
+    row.operator("resobuild.atlas_check", icon="VIEWZOOM")
     st = _status.get(g.uid)
     if not st:
-        col.label(text="Sync, Analyze or Check to see the atlas")
+        ui.hint(layout, "Sync, Analyze or Check to see the atlas")
         return
-    box = layout.box().column(align=True)
-    box.label(text=f"As of {st['when']}")
+    if _issues(st):
+        box = layout.box().column(align=True)
+        ui.warn(box, f"{_issues(st)} item(s) need a look")
+        for title, key, what in _ISSUES:
+            if st[key]:
+                box.label(text=f"{title} ({what}):", icon="ERROR")
+                for name, why in st[key]:
+                    box.label(text=f"    {name}: {why}")
+    box = ui.section(layout, f"Result, as of {st['when']}", "CHECKMARK")
     n_tex, n_pages = st["textures"]
     box.label(text=f"{st['atlased']} material(s) share {n_pages} atlas material(s)", icon="MATERIAL")
     box.label(text=f"{n_tex} texture(s) become {n_pages} page(s)", icon="TEXTURE")
     for text, w, h in st["pages"]:
         box.label(text=f"    {w} x {h}  {text}")
     before, after = st["memory"]
-    box.label(text=f"Video memory: ~{_mb(before)} before, ~{_mb(after)} after")
+    box.label(text=f"Video memory: ~{_mb(before)} before, ~{_mb(after)} after", icon="MEMORY")
     if st["split"]:
-        box.label(text="A light map per material: those materials stay apart", icon="INFO")
+        ui.hint(box, "A light map per material: those materials stay apart")
     if st["merge"]:
         box.label(text=f"{st['merged']} object(s) merged into one mesh", icon="MESH_DATA")
         if st["collide"]:
             box.label(text="All of it collides", icon="MOD_PHYSICS")
         if st["hidden"]:
-            box.label(text=f"{st['hidden']} hidden object(s) not sent")
-    for title, key in (("Left out", "left"), ("Not atlased", "objects_left"), ("Not merged", "separate")):
-        if st[key]:
-            sub = layout.column(align=True)
-            sub.label(text=title, icon="ERROR")
-            for name, why in st[key]:
-                sub.label(text=f"    {name}: {why}")
+            ui.hint(box, f"{st['hidden']} hidden object(s) not sent", "HIDE_ON")
 
 
 # ------------------------------------------------------------------------------------------- registration

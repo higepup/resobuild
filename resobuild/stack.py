@@ -702,7 +702,8 @@ def draw(layout, obj):
     r = box.row(align=True)
     r.prop(s, "preview_upto", toggle=True, icon="HIDE_OFF")
     if s.preview_upto:
-        r.label(text="Partial terrain: turn off before syncing", icon="ERROR")
+        from . import ui
+        ui.warn(box, "Partial terrain: turn off before syncing")
     if s.last_time:
         box.label(text=f"Last generate: {s.last_time:.2f} s")
     sub = box.column(align=True)

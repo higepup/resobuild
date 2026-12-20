@@ -125,8 +125,16 @@ colour-bar legend. See [Visualisation](#visualisation).
 See [The Resonite World collection](#the-resonite-world-collection).
 
 **`__init__`**: add-on registration, scene/object/material properties, the Sync / Rebuild all / Pixel-sharp
-textures / Set on all materials / Add Terrain operators, the sidebar panel, and the depsgraph handler that feeds change tracking,
-the overlay and auto-sync.
+textures / Set on all materials / Add Terrain operators, the main sidebar panel (connection, sync, the last sync's
+status and warnings), and the depsgraph handler that feeds change tracking, the overlay and auto-sync.
+
+**`ui`**: the sidebar's layout. Shared helpers (`section`: a box per concern with a heading; `warn`: a red line with
+ERROR for something that needs doing; `hint`: INFO; `header_icon`: an ERROR icon in a panel header when something
+inside needs attention) and the sub-panels for the active object (collision, chunks, its groups), its materials,
+terrain (with Surface Layers and Terrain Overlay under it) and scatter layers. Sub-panels are registered in this
+order: Object, Materials, Terrain, Scatter Layer, Baked Lighting, Texture Atlases, Diagnostics, Resonite World.
+Headers flag a failed sync or fetch, stale bakes (count), atlas groups with things left out (count), and the number
+of diagnostics suggestions.
 
 ## Coordinate conventions
 

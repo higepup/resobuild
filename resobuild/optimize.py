@@ -294,10 +294,12 @@ def draw(layout, report, names):
     if not found:
         box.label(text="No suggestions", icon="CHECKMARK")
         return
-    box.label(text="Suggestions", icon="LIGHT")
+    row = box.row()
+    row.alert = True
+    row.label(text=f"{len(found)} suggestion(s)", icon="LIGHT")
     for s in found:
-        col = box.column(align=True)
-        col.label(text=s.title)
+        col = box.box().column(align=True)
+        col.label(text=s.title, icon="RIGHTARROW_THIN")
         col.label(text=f"    {s.effect}")
         row = col.row(align=True)
         if s.key in BUTTONS:
@@ -308,7 +310,6 @@ def draw(layout, report, names):
             row.label(text=f"    ~{size_text(s.saves)}")
         op = row.operator("resobuild.optimize_select", text="", icon="RESTRICT_SELECT_OFF")
         op.key, op.title = s.key, s.title
-        box.separator(factor=0.5)
 
 
 classes = (RESOBUILD_OT_optimize, RESOBUILD_OT_optimize_select)
