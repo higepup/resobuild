@@ -2,7 +2,7 @@
 
 bl_info = {
     "name": "ResoBuild",
-    "author": "higepup",
+    "author": "resobuild contributors",
     "version": (0, 3, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > ResoBuild",
