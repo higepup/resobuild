@@ -29,7 +29,9 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `optimize.py`: suggestions from those statistics, with the buttons that apply them.
   - `worldview.py`: the Resonite World collection (stand-ins for things placed in the world by hand) and Send Moves.
   - `viz.py`: layer snapshots, thumbnails and the GPU terrain overlay.
-  - `__init__.py`: add-on registration, properties, operators, sidebar panel, auto-sync.
+  - `ui.py`: sidebar layout helpers (sections, warnings, hints, header icons) and the Object, Materials, Terrain,
+    Surface Layers, Terrain Overlay and Scatter Layer panels.
+  - `__init__.py`: add-on registration, properties, operators, main sidebar panel (connection and sync), auto-sync.
 - `tools/`: test scripts, `fakeworld.py` (an in-memory Resonite world for sync tests that don't need Resonite; it
   can also pretend a texture fails to convert, hold slots placed by hand and keep a driven slot from moving),
   `worldview_probe.py` (what Fetch World makes of a live world, read only),

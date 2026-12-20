@@ -66,7 +66,7 @@ class Layout:
 
 def drawn():
     lay = Layout()
-    resobuild.RESOBUILD_PT_panel.draw(SimpleNamespace(layout=lay), bpy.context)
+    resobuild.ui.RESOBUILD_PT_materials.draw(SimpleNamespace(layout=lay), bpy.context)
     return lay
 
 

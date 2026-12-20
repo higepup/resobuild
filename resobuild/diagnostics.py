@@ -429,12 +429,23 @@ class RESOBUILD_PT_diagnostics(bpy.types.Panel):
     bl_parent_id = "RESOBUILD_PT_panel"
     bl_options = {"DEFAULT_CLOSED"}
 
-    def draw(self, context):
+    def draw_header(self, context):
         from . import optimize
+        r = _reports.get(context.scene.name)
+        if r is not None:
+            n = len(optimize.suggestions(r, _names(context)))
+            if n:
+                self.layout.label(text=str(n), icon="LIGHT")
+
+    def draw(self, context):
+        from . import optimize, ui
         layout, scene = self.layout, context.scene
         r = _reports.get(scene.name)
-        layout.operator("resobuild.analyze", icon="VIEWZOOM", text="Analyze Again" if r else "Analyze")
+        row = layout.row()
+        row.scale_y = 1.3
+        row.operator("resobuild.analyze", icon="VIEWZOOM", text="Analyze Again" if r else "Analyze")
         if r is None:
+            ui.hint(layout, "Counts what the world will cost, without syncing")
             return
         row = layout.row()
         row.prop(scene, "reso_diag_selected")
@@ -447,7 +458,9 @@ class RESOBUILD_PT_diagnostics(bpy.types.Panel):
             split.label(text=name, icon=icon)
             split.label(text=value)
 
-        box = layout.box().column(align=True)
+        optimize.draw(layout, r, names)
+
+        box = ui.section(layout, "Cost", "INFO").column(align=True)
         line(box, "Texture memory", f"~{size_text(s['textures'][1])} ({s['textures'][0]})", "TEXTURE")
         for k, (n, v) in s["kinds"].items():
             if n:
@@ -458,12 +471,9 @@ class RESOBUILD_PT_diagnostics(bpy.types.Panel):
         line(box, "Lights", f"{s['lights']} ({s['shadow_lights']} with shadows)", "LIGHT")
         line(box, "Colliders", f"{s['colliders']:,}", "MOD_PHYSICS")
 
-        optimize.draw(layout, r, names)
-
         tex = r.textures_of(r.pick(names))
         tags = {id(t): tag for tag, t in r.textures.items()}
-        col = layout.column(align=True)
-        col.label(text="Largest textures (click to select their objects)")
+        col = ui.section(layout, "Largest textures (click to select their objects)", "TEXTURE").column(align=True)
         for t in tex[:scene.reso_diag_rows]:
             split = col.split(factor=0.68, align=True)
             split.operator("resobuild.diag_select", text=t.name, emboss=False).tag = tags[id(t)]

@@ -511,7 +511,7 @@ class RESOBUILD_OT_surface_brush_add(bpy.types.Operator):
 def draw(layout, obj):
     s = obj.reso_surface
     box = layout.box()
-    box.label(text="Surface layers (later layers paint over earlier)", icon="MATERIAL")
+    box.label(text="Later layers paint over earlier ones", icon="MATERIAL")
     row = box.row()
     row.template_list("RESOBUILD_UL_surface", "", s, "layers", s, "active", rows=4)
     col = row.column(align=True)
@@ -526,7 +526,8 @@ def draw(layout, obj):
     sub.prop(s, "blend_width")
     sub.prop(s, "blend_sharpness")
     if s.blend and splat.modifier_input(obj, "Tile Size") is None:
-        col.label(text="Blending needs the ResoBuild Terrain modifier", icon="ERROR")
+        from . import ui
+        ui.warn(col, "Blending needs the ResoBuild Terrain modifier")
     if not s.layers or s.active >= len(s.layers):
         return
     ly = s.layers[s.active]

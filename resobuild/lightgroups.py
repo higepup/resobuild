@@ -10,7 +10,7 @@ import uuid
 
 import bpy
 
-from . import convert, lamps, lightbake, vertexlight
+from . import convert, lightbake, vertexlight
 from .lightbake import can_bake, fold
 
 P = bpy.props
@@ -120,6 +120,7 @@ def state(group, objs, live) -> str:
     return "OK" if list(maps[0].get("rb_light_live") or ()) == live else "LAMPS"
 
 
+_STALE = ("CHANGED", "LAMPS")
 _STATES = {"EMPTY": ("No objects yet", "RADIOBUT_OFF"), "NEW": ("Not baked yet", "RADIOBUT_OFF"),
            "CHANGED": ("Objects or layout changed: bake again", "ERROR"),
            "LAMPS": ("Live lamps changed: bake again", "ERROR"), "OK": ("Baked", "CHECKMARK")}
@@ -400,12 +401,18 @@ class RESOBUILD_PT_light(bpy.types.Panel):
     bl_parent_id = "RESOBUILD_PT_panel"
     bl_options = {"DEFAULT_CLOSED"}
 
+    def draw_header(self, context):
+        from . import ui
+        s = context.scene
+        groups, live = by_group(s), sorted(o.name for o in lightbake.live_lamps(s))
+        stale = sum(state(g, groups[g.uid], live) in _STALE for g in s.reso_light_groups)
+        ui.header_icon(self.layout, stale, str(stale))
+
     def draw(self, context):
+        from . import ui
         layout, s, obj = self.layout, context.scene, context.active_object
         if obj is not None and obj.type == "LIGHT":
-            box = layout.box()
-            box.label(text=obj.name, icon="LIGHT")
-            lamps.draw(box, obj)
+            ui.hint(layout, f"{obj.name}: its Resonite settings are in the Object panel", "LIGHT")
         groups = by_group(s)
         live = sorted(o.name for o in lightbake.live_lamps(s))
         _drawn.clear()
@@ -424,20 +431,29 @@ class RESOBUILD_PT_light(bpy.types.Panel):
             own = group_of(s, obj)
             if own is None and (obj.reso_lightmap or obj.get("rb_vlight_uid")):
                 box = layout.box()
-                box.label(text=f"{obj.name} has baked light but no group", icon="INFO")
+                ui.warn(box, f"{obj.name} has baked light but no group")
                 row = box.row(align=True)
                 row.operator("resobuild.light_group_add", text="Make Groups from Bakes").from_bakes = True
                 row.operator("resobuild.clear_light", text="Remove Light").selected = True
             elif own is not None and own.uid != g.uid:
                 row = layout.row()
-                row.label(text=f"{obj.name} is in {own.name}")
+                row.label(text=f"{obj.name} is in {own.name}", icon="INFO")
                 row.operator("resobuild.light_group_objects", text="Show").action = "SHOW"
         if g is not None:
             _draw_group(layout, s, g, groups[g.uid])
 
 
 def _draw_group(layout, s, g, objs):
-    """The current group: its objects, settings and baked light."""
+    """The current group: its state, objects, settings, bake buttons and baked light."""
+    from . import ui
+    text, icon = _STATES[_drawn[g.uid][1]]
+    if _drawn[g.uid][1] in _STALE:
+        ui.warn(layout, text, icon)
+    else:
+        layout.label(text=text, icon=icon)
+    col = ui.section(layout, "Objects", "OUTLINER_OB_GROUP_INSTANCE")
+    layout_ = layout
+    layout = col
     row = layout.row(align=True)
     for action, text in (("ADD", "Add"), ("REMOVE", "Remove"), ("SELECT", "Select")):
         row.operator("resobuild.light_group_objects", text=text).action = action
@@ -452,7 +468,8 @@ def _draw_group(layout, s, g, objs):
             op = row.operator("resobuild.light_group_objects", text="", icon="X", emboss=False)
             op.action, op.object = "REMOVE", o.name
 
-    col = layout.column()
+    layout = layout_
+    col = ui.section(layout, "Bake Settings", "PREFERENCES")
     col.prop(g, "layout")
     vertex = g.layout == "VERTEX"  # no maps: no size, split or occlusion, and no lightmap UVs
     if g.layout == "TEXTURE":
@@ -467,11 +484,11 @@ def _draw_group(layout, s, g, objs):
         sub = row.row(align=True)
         sub.enabled = g.ao
         sub.prop(g, "ao_distance", text="Distance")
-    text, icon = _STATES[_drawn[g.uid][1]]
-    col.label(text=text, icon=icon)
+    col = ui.section(layout, "Bake", "RENDER_STILL")
     if not vertex:
         col.operator("resobuild.light_uv", icon="UV")
     row = col.row(align=True)
+    row.scale_y = 1.3
     row.operator("resobuild.bake_light", icon="LIGHT")
     if len(s.reso_light_groups) > 1:
         row.operator("resobuild.bake_light", text="Bake All Groups").all_groups = True
@@ -480,7 +497,7 @@ def _draw_group(layout, s, g, objs):
     lit = next((o for o in objs if o.get("rb_vlight_uid")), None) if vertex or light is None else None
     if light is None and lit is None:
         return
-    box = layout.box()
+    box = ui.section(layout, "Baked Light", "SHADING_RENDERED")
     box.prop(g, "use")
     if lit is not None:  # vertex light: Strength is on the objects (kept the same on all of them)
         box.prop(lit, "reso_vlight_strength")
