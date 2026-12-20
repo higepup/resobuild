@@ -311,7 +311,10 @@ sends it as the emission map of `PBS_MultiUV_Metallic`, read through UV channel 
     sun and sky only when asked for, hidden objects and `*_col` casting no shadows, `convert.measuring_shapes` on;
     the same bake scene as the light maps. Each corner is one sample point, so it takes 4x the group's samples and
     isn't denoised; corners of one vertex with one normal are averaged, so smooth surfaces have no seams. A glowing
-    material's own glow is added as glow / its colour, as sync multiplies the colour back. The user's active and
+    material's own glow is added as glow / its colour, as sync multiplies the colour back; except glow through an
+    image other than the albedo texture (`vertexlight.texture_glow`): corners on bright texels got 30-50x light that
+    smeared across their faces like a highlight, so it is left out (still lighting the rest) and the bake says so.
+    The user's active and
     render colour attributes stay as they were.
   - **No occlusion.** There is no second UV channel for an occlusion map, so it is left out: the light is all the
     bake gives. Resonite's ambient light still reaches corners.
