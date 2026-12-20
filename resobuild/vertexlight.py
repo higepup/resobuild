@@ -159,6 +159,34 @@ def _smooth(me, rgb) -> np.ndarray:
     return out
 
 
+def texture_glow(mat) -> bool:
+    """Whether a material glows through an image of its own (not its albedo texture). Vertex light shows glow as
+    albedo x corner colour, so such glow only lands on the corners that happen to sit on bright texels and smears
+    across their faces: the bake leaves it out."""
+    socket, unlit = convert._color_socket(mat)
+    if socket is None or unlit or socket.node.type != "BSDF_PRINCIPLED":
+        return False
+    strength, col = socket.node.inputs["Emission Strength"], socket.node.inputs["Emission Color"]
+    if not (strength.is_linked or strength.default_value > 0) or not (col.is_linked or max(col.default_value[:3]) > 0):
+        return False
+    albedo = convert.material_info(mat).image
+    return any((tex := convert._upstream_image(s)) is not None and tex.image != albedo
+               for s in (strength, col) if s.is_linked)
+
+
+def _corner_slots(me) -> np.ndarray:
+    """The material slot of every corner."""
+    n = len(me.polygons)
+    idx, start, total = (np.empty(n, np.int32) for _ in range(3))
+    me.polygons.foreach_get("material_index", idx)
+    me.polygons.foreach_get("loop_start", start)
+    me.polygons.foreach_get("loop_total", total)
+    out = np.zeros(len(me.loops), np.int32)
+    out[np.repeat(start, total) + np.arange(total.sum()) - np.repeat(np.cumsum(total) - total, total)] = \
+        np.repeat(idx, total)
+    return out
+
+
 def bake(context, objs, samples=128, sky=False, log=print, name=None):
     """Bake the light on `objs` into their meshes' `RB Light` colours. Returns the bake's ID.
     name: what the bake is called in messages (default: the first object)."""
@@ -187,6 +215,11 @@ def bake(context, objs, samples=128, sky=False, log=print, name=None):
     for n, share in coarse:
         log(f"{n!r}: {share:.0%} of its surface is in faces over {COARSE:g} m across; vertex light shows only at "
             "their corners, so light and shadow there smear. Subdivide it, or use a light map layout")
+    for o in objs:
+        glowing = [m.name for m in {convert.slot_material(s) for s in o.material_slots} if m and texture_glow(m)]
+        if glowing:
+            log(f"{o.name!r}: {', '.join(sorted(glowing))} glow through an emission texture, which vertex light can't "
+                "show; left out (they still light what's around them). Use a light map layout to keep it")
 
     scene = context.scene
     live = lightbake.live_lamps(scene)
@@ -247,6 +280,10 @@ def bake(context, objs, samples=128, sky=False, log=print, name=None):
                 if any(g for _, _, g in mats.values()):  # glow / colour: sync multiplies the colour back
                     glow = run(0, 4, dark, type="EMIT")
                     colour = run(1, 4, dark, type="EMIT")
+                    for (t, slots), g in zip(temps, glow):
+                        skip = [i for i, m in enumerate(slots) if m is not None and texture_glow(m)]
+                        if skip:
+                            g[np.isin(_corner_slots(t.data), skip)] = 0.0
                     lit = [a + g / np.maximum(c, 0.02) for a, g, c in zip(lit, glow, colour)]
                 lit = [_smooth(t.data, a) for (t, _), a in zip(temps, lit)]
             finally:

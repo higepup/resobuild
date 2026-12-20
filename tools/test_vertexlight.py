@@ -306,6 +306,31 @@ s = diag.summary(report, ["Floor", "Box"])
 check("diagnostics count no baked light textures", s["kinds"]["Baked light"] == (0, 0)
       and s["kinds"]["Baked occlusion"] == (0, 0) and s["kinds"]["Textures"][0] == 1, s["kinds"])
 
+# ------------------------------------------------------------------------------------------ texture glow
+dark = bpy.data.images.new("dark", 4, 4)
+dark.pixels.foreach_set(np.tile([0.05, 0.05, 0.05, 1.0], 16).astype(np.float32))
+spots = bpy.data.images.new("spots", 4, 4)
+spots.pixels.foreach_set(np.array([[1.0] * 4 if i % 2 else [0, 0, 0, 1.0] for i in range(16)], np.float32).ravel())
+lamp_mat = material("Lamp", (1, 1, 1), dark)
+p = lamp_mat.node_tree.nodes["Principled BSDF"]
+em = lamp_mat.node_tree.nodes.new("ShaderNodeTexImage")
+em.image = spots
+lamp_mat.node_tree.links.new(em.outputs[0], p.inputs["Emission Color"])
+p.inputs["Emission Strength"].default_value = 1.0
+plain_glow = material("Plain glow", (0.5, 0.5, 0.5), dark)
+plain_glow.node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value = 1.0
+check("glow through its own texture is texture glow", vertexlight.texture_glow(lamp_mat))
+check("uniform glow isn't", not vertexlight.texture_glow(plain_glow) and not vertexlight.texture_glow(None))
+bpy.ops.mesh.primitive_cube_add(size=0.2, location=(5, 5, 0.1))
+jar = bpy.context.active_object
+jar.name = "Jar"
+jar.data.materials.append(lamp_mat)
+notes = []
+vertexlight.bake(bpy.context, [jar], 4, log=notes.append)
+check("texture glow is left out of vertex light", float(light(jar).max()) < 2.0, float(light(jar).max()))
+check("and reported", any("Jar" in n and "Lamp" in n and "emission texture" in n for n in notes), notes)
+bpy.data.objects.remove(jar)
+
 # ------------------------------------------------------------------------------------------ big faces
 bpy.ops.mesh.primitive_plane_add(size=6, location=(0, 0, -0.01))
 wall = bpy.context.active_object
