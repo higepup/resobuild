@@ -82,6 +82,9 @@ evaluated terrain, picks the at most 4 layers per chunk, packs per-layer height 
 triangles for sync, and keeps the Blender viewport preview (object-linked preview materials). See
 [Blended surface layers](#blended-surface-layers).
 
+**`proplod`**: LODs of whole objects: settings, generated (Decimate Collapse) and own LOD meshes, and the LOD
+levels of merged scatter chunks from their instances. See [Prop LODs](#prop-lods).
+
 **`scatter`**: scatter layers (`obj.reso_scatter`): a separate object whose `ResoBuild Scatter: <object>` node
 group reads a terrain through Object Info and instances a collection on Poisson-disc points, filtered by surface
 layer, height, slope and an attribute mask, spaced by the items' sizes. Items can have their own per-instance
@@ -547,6 +550,37 @@ settings, can be undone, and analyze again:
 - Mesh colliders on chunks use the **coarsest** level: much cheaper, same footprint.
 - Collision-only objects (`*_col`) get no renderers and so no LODs.
 
+### Prop LODs
+
+Chunked objects get LODs per chunk (above). Everything else, and whatever a scatter layer places, gets them from its
+own settings (`proplod`):
+
+- **Settings** on the object: LOD Levels (`reso_lod`, 0-2, the same property chunks use), Detail per Level
+  (`reso_lod_ratio`, default 0.4: LOD1 keeps that share of the triangles, LOD2 its square), LOD1 / LOD2 Mesh
+  (`reso_lod1`, `reso_lod2`: the user's own mesh for that level; its object's transform is ignored) and Cull Below.
+- **Generated levels** are Blender's Decimate (Collapse) on a temporary object made from the evaluated mesh, with the
+  object's material slots, evaluated with `convert.measuring_shapes` on so change tracking ignores it. Collapse keeps
+  silhouettes, UVs and materials, which vertex clustering on a coarse grid wipes out at prop size. Results are cached
+  per (object, full mesh digest, share kept) until `sync.forget()`.
+- **Own LOD meshes** are left out of `synced_objects` and of `scatter.source_items`, and their materials join the
+  sync's materials. An edit to one marks the objects using it, and the scatter layers placing those (`sync._mark`).
+- **A plain object** gets LOD child slots (`rb:lod:<n>`) and an `LODGroup` like a chunk, handing over at
+  `proplod.SCREEN` (15% and 5% of screen height: a prop is small next to a 32 m chunk) and hidden below Cull Below.
+  Not for objects with blendshapes, baked light or atlased faces: their LOD meshes couldn't show what the full mesh
+  does (they'd need the blendshapes, the lightmap UVs or vertex light, the atlas UVs).
+- **Instances mode:** every instance slot gets its source's LOD levels and Cull Below the same way. The LOD meshes
+  are content addressed, so all instances of a source share them. LOD digests and Cull Below are in the instance tag.
+- **Merged mode:** the layer's group stores, before Realize Instances, each instance's item index (`rb_lod_item`),
+  transform (`rb_lod_xform`, a 4x4 matrix) and number (`rb_lod_inst`); they survive realizing as point attributes.
+  `convert.mesh_arrays` reads them into `MeshArrays.instances` and a per-vertex `anchor` (the instance's origin), and
+  `split()` then puts each triangle in the chunk of its instance's origin: an instance is never cut between chunks.
+  `proplod.merged_lods` builds each chunk's LOD level n from the same instances with their objects' level-n meshes
+  (the coarsest they have when they have fewer levels, the full mesh with none), transformed by the stored matrices;
+  a collection item expands to its mesh objects where Collection Info puts them (world transform less the instance
+  offset). The layer has as many levels as its most detailed source, and uses the chunk thresholds and its own Cull
+  Below. Its own LOD Levels doesn't apply. Its settings fingerprint holds its sources' LOD settings.
+- **Colliders** of objects and chunks with LODs use the coarsest level, as for chunks.
+
 ### Change tracking
 
 Converting a large mesh is the expensive part of a sync, so unchanged objects are not converted again.
@@ -767,8 +801,8 @@ objects and its child collections) share the density equally.
 
 | Sync As | In Blender | In Resonite |
 |---|---|---|
-| Merged (default) | instances realized into one mesh | a normal chunked object (chunk = max(32 m, terrain chunk), Cull Below 0.02) with the sources' materials |
-| Instances | instances kept | one `rb:inst` slot per instance, all sharing the source object's mesh asset and collider settings |
+| Merged (default) | instances realized into one mesh | a normal chunked object (chunk = max(32 m, terrain chunk), Cull Below 0.02) with the sources' materials; each instance whole in one chunk, chunk LODs from the sources' LOD meshes ([Prop LODs](#prop-lods)) |
+| Instances | instances kept | one `rb:inst` slot per instance, all sharing the source object's mesh asset, collider settings and LODs |
 
 Populate adds five merged layers (Forest, Groves, Bushes, Rocks, Grass Tufts) from freshly generated assets,
 restricted to suitable surface layers and slopes and kept 0.2 m above the recorded water level. Grass tufts cull
@@ -999,8 +1033,8 @@ None known.
   too, through walls unless **Shadows** is on.
 - **Baked light is static.** It doesn't fall on avatars or other objects, and moving a lamp or a wall needs a new bake.
   Geometry copied by a modifier (Mirror, Array) shares one piece of the lightmap. Blender is blocked while baking.
-- **Scatter in Instances mode isn't chunked or LOD'd**, and instances are matched by index, so a reseed updates
-  many slots.
+- **Scatter in Instances mode isn't chunked**, and instances are matched by index, so a reseed updates many slots.
+- **Prop LODs swap whole meshes.** No cross-fading between levels and no impostors (billboards) for far props.
 - **Water is a flat plane.** Rivers are carved channels in the terrain; there's no river water surface.
 - **Version dependency.** Sending reference lists in one pass relies on Resonite 2026.11 / ResoniteLink 0.13
   (see `REF_LIST_TWO_PASS`).

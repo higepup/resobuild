@@ -25,6 +25,7 @@ C_INV = C.transposed()
 
 LIGHTMAP_UV = "RB Lightmap"  # UV map of baked light (lightbake.py), sent as the second UV channel
 LIGHT_COLORS = "RB Light"    # colour attribute of baked vertex light (vertexlight.py), never sent as the user's colours
+_INST, _ITEM, _XFORM = "rb_lod_inst", "rb_lod_item", "rb_lod_xform"  # merged scatter's instances (proplod)
 
 
 def setting(idblock, name: str, default):
@@ -81,6 +82,10 @@ class MeshArrays:
     #                                                bring their own, e.g. merged scatter)
     shapes: list = field(default_factory=list)     # blendshapes: (name, (n,3) position deltas), one frame each
     uv2: np.ndarray | None = None                  # second UV channel: the lightmap (only with uv)
+    # merged scatter (proplod): per vertex, the Resonite-space origin of the instance it belongs to (split() keeps
+    # each instance whole in its origin's chunk); and (ids, items, (k,4,4) Blender matrices) of the instances
+    anchor: np.ndarray | None = None
+    instances: tuple | None = None
 
 
 # ------------------------------------------------------------------------------------------- shape keys
@@ -250,6 +255,20 @@ def _mesh_arrays(obj, depsgraph, names, deltas, lightmap=False, light_slots=None
                 c[on, 3] = 1.0
             cols.append(c)
 
+        inst_ids = instances = None
+        attrs = me.attributes
+        if all(n in attrs and attrs[n].domain == "POINT" for n in (_INST, _ITEM, _XFORM)):  # merged scatter
+            ids = np.empty(nv, np.int32)
+            attrs[_INST].data.foreach_get("value", ids)
+            items = np.empty(nv, np.int32)
+            attrs[_ITEM].data.foreach_get("value", items)
+            xf = np.empty(nv * 16, np.float32)
+            attrs[_XFORM].data.foreach_get("value", xf)
+            uniq_ids, first = np.unique(ids, return_index=True)
+            instances = (uniq_ids, items[first], xf.reshape(-1, 4, 4)[first].transpose(0, 2, 1))  # column-major
+            inst_ids = ids[loop_vert]
+            cols.append(inst_ids[:, None].astype(np.float32))  # no vertex shared between instances
+
         shapes = names if deltas and len(deltas[0]) == nl else []
         if shapes:
             cols.extend(deltas)  # in the vertex key: corners equal in the basis but apart in a shape stay apart
@@ -281,9 +300,15 @@ def _mesh_arrays(obj, depsgraph, names, deltas, lightmap=False, light_slots=None
         uv2, k = uniq[:, 8:10], 10
     col = uniq[:, k:k + 4] if has_col else None
     k += 4 if has_col else 0
+    anchor = None
+    if instances is not None:
+        origins = to_reso_points(instances[2][:, :3, 3])
+        anchor = origins[np.searchsorted(instances[0], uniq[:, k].astype(np.int32))].astype(np.float32)
+        k += 1
     deltas = [(name, to_reso_points(uniq[:, k + 3 * i:k + 3 * i + 3])) for i, name in enumerate(shapes)]
     return MeshArrays(pos=to_reso_points(uniq[:, 0:3]), nor=to_reso_points(uniq[:, 3:6]), uv=uvs,
-                      col=col, tris=tris, tri_mat=tri_mat, materials=materials, shapes=deltas, uv2=uv2)
+                      col=col, tris=tris, tri_mat=tri_mat, materials=materials, shapes=deltas, uv2=uv2,
+                      anchor=anchor, instances=instances)
 
 
 def pack(a: MeshArrays) -> MeshData:
@@ -332,8 +357,9 @@ def unique_rows(a: np.ndarray, counts: bool = False):
 
 
 def chunk_index(a: MeshArrays, size: float) -> tuple[np.ndarray, np.ndarray]:
-    """Per triangle: the (i, j) of the chunk split() puts it in."""
-    centre = a.pos[a.tris].mean(axis=1)
+    """Per triangle: the (i, j) of the chunk split() puts it in: by its centre, or for merged scatter by its
+    instance's origin (an instance stays whole, so its LOD levels can swap it out in one piece)."""
+    centre = a.anchor[a.tris[:, 0]] if a.anchor is not None else a.pos[a.tris].mean(axis=1)
     return np.floor(centre[:, 0] / size).astype(np.int64), np.floor(centre[:, 2] / size).astype(np.int64)
 
 

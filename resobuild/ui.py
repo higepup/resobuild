@@ -95,22 +95,50 @@ class RESOBUILD_PT_object(_Sub, bpy.types.Panel):
             hint(col, "Collision only: never rendered")
         col.prop(obj, "reso_collider")
         if obj.type == "MESH" and obj.reso_collider == "mesh" and _collider_lod(obj):
-            hint(col, "Each chunk collides with its coarsest LOD")
+            hint(col, "Collides with its coarsest LOD" if obj.reso_chunk == 0 else "Each chunk collides with its coarsest LOD")
         elif _collider_heavy(obj):
             warn(col, f"Mesh collider on {len(obj.data.polygons):,} faces")
             hint(col, "Use Box, or a simple *_col object", "BLANK1")
         col = section(layout, "Chunks and Distance", "MESH_GRID")
         col.prop(obj, "reso_chunk")
-        r = col.row(align=True)
-        r.enabled = obj.reso_chunk > 0
-        r.prop(obj, "reso_lod")
-        r.prop(obj, "reso_lod_cull")
+        sc = getattr(obj, "reso_scatter", None)
+        if sc is not None and sc.terrain is not None:  # a scatter layer: its sources' LOD settings count
+            r = col.row(align=True)
+            r.enabled = obj.reso_chunk > 0
+            r.prop(obj, "reso_lod_cull")
+            hint(col, "LODs come from each scattered object's own LOD Levels")
+        elif obj.reso_chunk > 0:
+            r = col.row(align=True)
+            r.prop(obj, "reso_lod")
+            r.prop(obj, "reso_lod_cull")
+        elif obj.type == "MESH":
+            _prop_lods(col, obj)
         _object_notes(layout, context, obj)
 
 
+def _prop_lods(col, obj):
+    """LODs of a whole object (proplod): levels, how much each keeps, own meshes, culling."""
+    from . import lightbake, proplod, vertexlight
+    r = col.row(align=True)
+    r.prop(obj, "reso_lod")
+    r.prop(obj, "reso_lod_cull")
+    if obj.reso_lod == 0:
+        return
+    col.prop(obj, "reso_lod_ratio")
+    for k in range(1, obj.reso_lod + 1):
+        col.prop(obj, f"reso_lod{k}")
+    if obj in proplod.lod_meshes():
+        warn(col, "This object is another object's LOD mesh")
+    if lightbake.images(obj) is not None or vertexlight.light(obj) is not None:
+        hint(col, "Objects with baked light are sent without LODs")
+    elif proplod.levels(obj) and obj.data.shape_keys is not None:
+        hint(col, "Objects with shape keys are sent without LODs")
+
+
 def _collider_lod(obj):
-    """Chunks with LODs collide with their coarsest level, not the full mesh (sync._attach)."""
-    return obj.reso_chunk > 0 and obj.reso_lod > 0
+    """Objects and chunks with LODs collide with their coarsest level, not the full mesh (sync._attach)."""
+    from . import proplod
+    return (obj.reso_chunk > 0 and obj.reso_lod > 0) or proplod.levels(obj) > 0
 
 
 def _collider_heavy(obj):

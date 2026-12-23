@@ -52,7 +52,8 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from . import atlas, convert, lamps, lightbake, pan as pan_mod, reconnect, scatter, splat, vertexlight, worldview
+from . import (atlas, convert, lamps, lightbake, pan as pan_mod, proplod, reconnect, scatter, splat, vertexlight,
+               worldview)
 from .link import Link, LinkError, b, colorx, enum, enum_n, f, f2, f3, i as i32, ref, uri
 from .reconnect import tag as _tag, val as _val
 
@@ -154,7 +155,19 @@ def note_updates(depsgraph):
                     _mark(o)
 
 
-def _mark(obj):
+def _mark(obj, seen=None):
+    seen = set() if seen is None else seen
+    if obj in seen:
+        return
+    seen.add(obj)
+    # an own LOD mesh changes what the objects using it send, and so what the scatter layers placing those send
+    for o in proplod.owners(obj) if obj.type == "MESH" else ():
+        _mark(o, seen)
+        for layer in bpy.data.objects:
+            sc = getattr(layer, "reso_scatter", None)
+            if sc is not None and sc.terrain is not None and sc.collection is not None \
+                    and o.name in sc.collection.all_objects:
+                _mark(layer, seen)
     uid = convert.setting(obj, "reso_uid", "")
     if uid:
         global _seq
@@ -179,6 +192,7 @@ def forget():
     _CACHE.clear()
     _ROOTS.clear()
     atlas.forget()
+    proplod.forget()
 
 
 def is_active(obj, collision_only=None) -> bool:
@@ -239,7 +253,8 @@ def synced_objects(collection, view_layer=None) -> list:
             walk(ch, clc)
 
     walk(collection, lc)
-    return out
+    lods = proplod.lod_meshes()  # shown through the objects that use them as LOD meshes
+    return [o for o in out if o not in lods]
 
 
 # ---------------------------------------------------------------------------------------- syncer
@@ -264,15 +279,16 @@ def _float_list(values, ids=()) -> dict:
 class _Job:
     """Components to (re)build on one slot once the objects pass has decided what changes."""
     __slots__ = ("sid", "fetch", "data", "mats", "kind", "collision_only", "box", "existing", "lods", "cull",
-                 "old_lod_slots", "weights", "collider")
+                 "old_lod_slots", "weights", "collider", "screens")
 
     def __init__(self, sid, fetch, data, mats, kind, collision_only, box, lods=(), cull=0.0, old_lod_slots=(),
-                 weights=None):
+                 weights=None, screens=None):
         self.sid, self.fetch, self.data, self.mats = sid, fetch, data, mats
         self.weights = weights  # blendshape weights: the renderer is a SkinnedMeshRenderer
         self.kind, self.collision_only, self.box = kind, collision_only, box
         self.lods, self.cull = list(lods), cull  # coarser (MeshData, mats) levels; cull below this screen size
         self.old_lod_slots = list(old_lod_slots)
+        self.screens = screens or LOD_SCREEN  # screen heights where each level hands over to the next
         self.existing: list = []
         self.collider = None  # a mesh of its own for the MeshCollider (a merged atlas group), else the renderer's
 
@@ -923,7 +939,7 @@ class Syncer:
                     lod_elements = []
                     for n, renderers in enumerate(levels):
                         last = n == len(levels) - 1
-                        screen = job.cull if last else LOD_SCREEN[min(n, len(LOD_SCREEN) - 1)]
+                        screen = job.cull if last else job.screens[min(n, len(job.screens) - 1)]
                         lod_elements.append({"$type": "syncObject", "members": {
                             "ScreenRelativeTransitionHeight": f(screen),
                             "Renderers": {"$type": "list", "elements": [ref(r) for r in renderers]}}})
@@ -1062,11 +1078,20 @@ class Syncer:
         mats = self._mats(obj, data, blends.get(""), baked_uids)
         mesh_tag = f"rb:mesh:{data.digest[:16]}" if data else None
         box = self._box(obj) if kind == "box" else None
+        # prop LODs (proplod): coarser meshes of the whole object. Not for meshes whose LODs couldn't show what the
+        # full mesh does (blendshapes, baked light, atlas UVs)
+        plods, pcull = [], 0.0
+        if data and not collision_only and weights is None and not (baked or vlit) and obj not in self.plan_of:
+            for la, lobj in proplod.lod_arrays(obj, depsgraph, arrays):
+                ld = convert.pack(la)
+                plods.append((ld, self._mats(lobj, ld)))
+            pcull = proplod.cull(obj)
         config = _h(mesh_tag, [mat_uids.get(m, "default") for m in mats], collision_only, kind, box,
-                    chunk if chunked else 0)
+                    chunk if chunked else 0, *self._lod_key(plods, pcull, mat_uids))
         tag = f"rb:obj:{uid}:{config}"
         rmats = [] if collision_only else mats  # materials a renderer points at (collision-only: none)
         self._cur_mats.update(mat_uids.get(m, "default") for m in rmats)
+        self._cur_mats.update(mat_uids.get(m, "default") for _, lm in plods for m in lm)
 
         if slot is None:
             sid = self.q.add_slot(parent_slot_id, obj.name, position=pos, rotation=rot, scale=sca,
@@ -1086,8 +1111,12 @@ class Syncer:
         self._lamp(obj, sid, slot)
         if data:
             self.mesh(data, obj.name)  # mark the content-addressed mesh used even when nothing changed
+        for n, (ld, _) in enumerate(plods, start=1):
+            self.mesh(ld, f"{obj.name} LOD{n}")
         if rebuild:
-            self.jobs.append(_Job(sid, slot is not None, data, mats, kind, collision_only, box, weights=weights))
+            old_lods = [c["id"] for c in (slot or {}).get("children") or [] if _tag(c).startswith("rb:lod:")]
+            self.jobs.append(_Job(sid, slot is not None, data, mats, kind, collision_only, box, plods, pcull, old_lods,
+                                  weights=weights, screens=proplod.SCREEN))
             if slot is not None:
                 self.stats["rebuilt"] += 1
         elif weights is not None:
@@ -1099,7 +1128,10 @@ class Syncer:
         # LODs: coarser copies of each chunk that keep its border exactly (crack-free between any levels)
         levels = int(convert.setting(obj, "reso_lod", 0) or 0) if chunked else 0
         cull = float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0) if chunked else 0.0
-        pieces, lod_pieces = convert.chunk_lods(arrays, chunk, levels) if chunked else ({}, [])
+        if chunked and arrays.instances is not None:  # merged scatter: LODs from its sources' LOD meshes
+            pieces, lod_pieces = convert.split(arrays, chunk), proplod.merged_lods(arrays, chunk, obj, depsgraph)
+        else:
+            pieces, lod_pieces = convert.chunk_lods(arrays, chunk, levels) if chunked else ({}, [])
         pieces = {k: convert.pack(v) for k, v in pieces.items()}
         lod_pieces = [{k: convert.pack(v) for k, v in lp.items()} for lp in lod_pieces]
         for key, piece in pieces.items():
@@ -1139,18 +1171,23 @@ class Syncer:
         insts = self.instances.get(obj.name, [])
         inv = obj.matrix_world.inverted()
         for n, (src, mw) in enumerate(insts):
-            sdata, smats, skind, sbox = self._source(src, depsgraph)
+            sdata, smats, skind, sbox, slods, scull = self._source(src, depsgraph)
             ipos, irot, isca = convert.transform(inv @ mw)
             itag = f"rb:inst:{n}:" + _h(sdata.digest[:16] if sdata else None,
-                                       [mat_uids.get(m, "default") for m in smats], skind, sbox)
+                                       [mat_uids.get(m, "default") for m in smats], skind, sbox,
+                                       *self._lod_key(slods, scull, mat_uids))
             cur_insts[str(n)] = itag
             self._cur_mats.update(mat_uids.get(m, "default") for m in smats)
+            self._cur_mats.update(mat_uids.get(m, "default") for _, lm in slods for m in lm)
             old = old_insts.get(str(n))
             if sdata:
                 self.mesh(sdata, src.name)
+            for k, (ld, _) in enumerate(slods, start=1):
+                self.mesh(ld, f"{src.name} LOD{k}")
             if old is None:
                 isid = self.q.add_slot(sid, src.name, position=ipos, rotation=irot, scale=isca, tag=itag)
-                self.jobs.append(_Job(isid, False, sdata, smats, skind, False, sbox))
+                self.jobs.append(_Job(isid, False, sdata, smats, skind, False, sbox, slods, scull,
+                                      screens=proplod.SCREEN))
                 self.stats["instances sent"] += 1
                 continue
             changes = {}
@@ -1162,7 +1199,9 @@ class Syncer:
             if rebuild_i:
                 changes["tag"] = itag
                 changes["name"] = src.name
-                self.jobs.append(_Job(old["id"], True, sdata, smats, skind, False, sbox))
+                old_lods = [c["id"] for c in old.get("children") or [] if _tag(c).startswith("rb:lod:")]
+                self.jobs.append(_Job(old["id"], True, sdata, smats, skind, False, sbox, slods, scull, old_lods,
+                                      screens=proplod.SCREEN))
             if changes:
                 self.q.update_slot(old["id"], **changes)
                 self.stats["instances sent"] += 1
@@ -1219,12 +1258,17 @@ class Syncer:
     def _settings_key(obj):
         """Everything besides geometry that decides what an object syncs as; cheap to read every sync."""
         sc = getattr(obj, "reso_scatter", None)
-        scat = [sc.mode, sc.collection.name if sc.collection else ""] if sc is not None and sc.terrain else None
+        scat = None
+        if sc is not None and sc.terrain:  # with its sources' LOD settings: they decide its LODs
+            scat = [sc.mode, sc.collection.name if sc.collection else "",
+                    [[o.name, proplod.settings_key(o)] for it in scatter.source_items(sc.collection)
+                     for o, _ in proplod.item_objects(it)] if sc.collection else []]
         return [obj.type, obj.name.lower().endswith("_col"), str(convert.setting(obj, "reso_collider", "none")),
                 float(convert.setting(obj, "reso_chunk", 0.0) or 0.0), int(convert.setting(obj, "reso_lod", 0) or 0),
                 round(float(convert.setting(obj, "reso_lod_cull", 0.0) or 0.0), 6),
                 [m.name if m else "" for m in map(convert.slot_material, obj.material_slots)], scat,
-                lightbake.settings_key(obj), vertexlight.settings_key(obj), splat.settings_key(obj)]
+                lightbake.settings_key(obj), vertexlight.settings_key(obj), splat.settings_key(obj),
+                proplod.settings_key(obj)]
 
     @staticmethod
     def _world_matches(slot, entry):
@@ -1266,15 +1310,24 @@ class Syncer:
             self.q.update_slot(sid, parent=changes.pop("parent"))
         self.q.update_slot(sid, **changes)
 
+    @staticmethod
+    def _lod_key(lods, cull, mat_uids):
+        """What an object's or instance's LODGroup is made of, for its tag."""
+        return ([d.digest[:16] for d, _ in lods], [[mat_uids.get(m, "default") for m in lm] for _, lm in lods],
+                round(cull, 6))
+
     def _source(self, src, depsgraph):
-        """Mesh data, materials, collider kind and box of an instanced source object (cached per sync)."""
+        """Mesh data, materials, collider kind, box, LOD levels [(MeshData, materials)] and Cull Below of an
+        instanced source object (cached per sync)."""
         key = src.original.name
         if key not in self.source_cache:
             arrays = convert.mesh_arrays(src, depsgraph)
             data = convert.pack(arrays) if arrays is not None else None
             orig = src.original
             kind = str(convert.setting(orig, "reso_collider", "none")).lower()
-            self.source_cache[key] = (data, self._mats(orig, data), kind, self._box(orig) if kind == "box" else None)
+            lods = [(ld := convert.pack(la), self._mats(lobj, ld)) for la, lobj in proplod.lod_arrays(orig, depsgraph, arrays)]
+            self.source_cache[key] = (data, self._mats(orig, data), kind, self._box(orig) if kind == "box" else None,
+                                      lods, proplod.cull(orig))
         return self.source_cache[key]
 
     def sync_merged(self, plan, mat_uids, depsgraph, force):
@@ -1461,6 +1514,8 @@ class Syncer:
             if sc is not None and sc.collection is not None:
                 sources |= {s.material for so in sc.collection.all_objects for s in so.material_slots if s.material}
         mats |= sources
+        # own LOD meshes are never synced themselves, but their materials show
+        mats |= {s.material for lo in proplod.lod_meshes() for s in lo.material_slots if s.material}
         inst_mode = {o.name for o in objs if getattr(getattr(o, "reso_scatter", None), "mode", "") == "INSTANCES"
                      and o.reso_scatter.collection is not None}
         if inst_mode:

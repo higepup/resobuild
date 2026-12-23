@@ -290,9 +290,19 @@ if bpy is not None:
               description="Split this mesh into chunks of this size in Resonite (0: one mesh). Edits then "
                           "re-send only the chunks they touch, and Resonite can cull chunks out of view"))
         _prop(T.Object, "reso_lod", IntProperty(name="LOD Levels", default=0, min=0, max=2,
-              description="Coarser copies of each chunk for distance (needs Chunk Size): 1 = chunk/8 grid, 2 = also chunk/4"))
+              description="Coarser copies for distance. Chunked: of each chunk (1 = chunk/8 grid, 2 = also chunk/4). "
+                          "Otherwise: of the whole object, also where a scatter layer places it"))
+        _prop(T.Object, "reso_lod_ratio", FloatProperty(name="Detail per Level", default=0.4, min=0.01, max=1.0,
+              subtype="FACTOR", description="Share of the triangles a generated level keeps: LOD1 this much, LOD2 "
+                                            "this much of LOD1 (not for chunked objects)"))
+        for k in (1, 2):
+            _prop(T.Object, f"reso_lod{k}", PointerProperty(
+                name=f"LOD{k} Mesh", type=T.Object, poll=lambda self, o: o.type == "MESH" and o != self,
+                description=f"Your own mesh for LOD{k} instead of a generated one (its object's transform is "
+                            "ignored; it isn't synced or scattered on its own)"))
         _prop(T.Object, "reso_lod_cull", FloatProperty(name="Cull Below", default=0.0, min=0.0, max=1.0,
-              subtype="FACTOR", description="Hide chunks smaller than this fraction of the screen height (0: never)"))
+              subtype="FACTOR", description="Hide it (or each chunk) when smaller than this fraction of the screen "
+                                            "height (0: never)"))
         _prop(T.Object, "reso_uid", StringProperty(name="ResoBuild ID", options={"HIDDEN"},
               description="Links this object to its slot in Resonite"))
         _prop(T.Material, "reso_uid", StringProperty(name="ResoBuild ID", options={"HIDDEN"}))

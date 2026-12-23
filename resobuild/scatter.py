@@ -19,9 +19,10 @@ import numpy as np
 from bpy.props import (BoolProperty, BoolVectorProperty, CollectionProperty, EnumProperty, FloatProperty,
                        IntProperty, PointerProperty, StringProperty)
 
-from . import terrain
+from . import proplod, terrain
 
 MOD = "ResoBuild Scatter"
+GROUP_VERSION = 2  # bumped when build_group changes what it makes: older groups are rebuilt
 
 
 def _changed(self, context):
@@ -114,8 +115,11 @@ class ScatterSettings(_PerInstance, bpy.types.PropertyGroup):
 
 # ------------------------------------------------------------------------------------------- items and sizes
 def source_items(coll):
-    """What a layer picks from: the collection's own objects and its child collections (each one item)."""
-    return sorted(coll.objects, key=lambda o: o.name) + sorted(coll.children, key=lambda c: c.name)
+    """What a layer picks from: the collection's own objects and its child collections (each one item). Objects
+    used as another object's LOD mesh are no items of their own."""
+    lods = proplod.lod_meshes()
+    return sorted((o for o in coll.objects if o not in lods), key=lambda o: o.name) + \
+        sorted(coll.children, key=lambda c: c.name)
 
 
 def item_entry(s, item):
@@ -614,7 +618,10 @@ def build_group(obj, plan):
         L.new(source, inst.inputs["Instance"])
         L.new(align.outputs[0], inst.inputs["Rotation"])
         L.new(scale, inst.inputs["Scale"])
-        made.append(inst.outputs[0])
+        out_k = inst.outputs[0]
+        if s.mode == "MERGE":  # which item each instance is of, for sync's LODs (proplod)
+            out_k = g.store(out_k, proplod.ITEM, "INT", "INSTANCE", k, 800, y)
+        made.append(out_k)
     out = g.join(made, 900, 0)
     if out is None:
         return ng
@@ -630,6 +637,14 @@ def build_group(obj, plan):
         L.new(info.outputs[what], tf.inputs[socket])
     out = tf.outputs[0]
     if s.mode == "MERGE":
+        # every instance's transform and number survive realizing as point attributes: sync keeps each instance
+        # whole in one chunk and builds the chunks' LOD levels from them (proplod.merged_lods)
+        xf = N.new("GeometryNodeInstanceTransform")
+        xf.location = (1300, -250)
+        out = g.store(out, proplod.XFORM, "FLOAT4X4", "INSTANCE", xf.outputs[0], 1400, -100)
+        idx = N.new("GeometryNodeInputIndex")
+        idx.location = (1400, -300)
+        out = g.store(out, proplod.INST, "INT", "INSTANCE", idx.outputs[0], 1450, -150)
         real = N.new("GeometryNodeRealizeInstances")
         real.location = (1500, 0)
         L.new(out, real.inputs[0])
@@ -661,7 +676,7 @@ def _signature(obj, plan):
         return "empty"
     s = obj.reso_scatter
     items = [(i.name, i.session_uid, sorted(item_settings(s, i).items())) for i in source_items(s.collection)]
-    return repr((obj.name, s.terrain.session_uid, items, plan["classes"], plan["before_radius"], plan["salt"],
+    return repr((GROUP_VERSION, obj.name, s.terrain.session_uid, items, plan["classes"], plan["before_radius"], plan["salt"],
                  _surface_layers(s)))
 
 

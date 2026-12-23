@@ -16,6 +16,7 @@ How the code works is in [ARCHITECTURE.md](ARCHITECTURE.md). This page covers th
   - `stack.py`: terrain layer stack and presets; writes `rb_*` attributes onto the base grid.
   - `surface.py`, `scatter.py`, `water.py`, `assets.py`: surface layers, scatter layers and Populate, water,
     procedural assets.
+  - `proplod.py`: LODs of whole objects and scatter sources (generated or the user's own LOD meshes).
   - `splat.py`: blended surface layers (colour and height maps, sets of 4 per chunk, viewport preview).
   - `lightbake.py`: baked lighting (lightmap UVs, Cycles bake, baked materials).
   - `lightgroups.py`: light groups (what is baked together), their settings, operators and panel.
