@@ -398,7 +398,6 @@ class RESOBUILD_PT_light(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "ResoBuild"
     bl_label = "Baked Lighting"
-    bl_parent_id = "RESOBUILD_PT_panel"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw_header(self, context):

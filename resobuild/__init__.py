@@ -335,7 +335,7 @@ if bpy is not None:
         water.register()
         for c in _classes:
             bpy.utils.register_class(c)
-        for c in ui.PANELS:  # children of the panel above, in this order
+        for c in ui.PANELS:  # after the main panel, in this order
             bpy.utils.register_class(c)
         bpy.utils.register_class(lightgroups.RESOBUILD_PT_light)
         bpy.utils.register_class(atlas.RESOBUILD_PT_atlas)

@@ -2,8 +2,10 @@
 materials, terrain and scatter layers. The main panel (connection and sync) is in `__init__`; Baked Lighting, Texture
 Atlases, Diagnostics and Resonite World are in their own modules.
 
-Order of the sub-panels: Object, Materials, Terrain (Surface Layers, Terrain Overlay), Scatter Layer, Baked
-Lighting, Texture Atlases, Diagnostics, Resonite World (`PANELS` here, then the modules' panels, see `__init__`).
+Every panel is a top-level one in the ResoBuild tab: Blender indents the headers of nested panels but not their
+contents, which then stick out to the left. Order: Object, Materials, Terrain, Surface Layers, Terrain Overlay,
+Scatter Layer, Baked Lighting, Texture Atlases, Diagnostics, Resonite World (`PANELS` here, then the modules' panels,
+see `__init__`).
 
 Conventions: a box per concern with a heading (`section`); problems that need doing something red with ERROR
 (`warn`); things worth knowing with INFO (`hint`); a panel header shows an ERROR icon when something inside needs
@@ -11,7 +13,6 @@ attention (`header_icon`)."""
 import bpy
 
 CATEGORY = "ResoBuild"
-PARENT = "RESOBUILD_PT_panel"
 COLLIDER_TRIS = 3000  # a mesh collider above this many triangles gets a hint
 
 
@@ -43,11 +44,10 @@ def header_icon(layout, attention, text=""):
         row.label(text=text, icon="ERROR")
 
 
-class _Sub:
+class _Panel:
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = CATEGORY
-    bl_parent_id = PARENT
 
 
 # ----------------------------------------------------------------------------------------------- object
@@ -72,7 +72,7 @@ def _object_notes(layout, context, obj):
             hint(col, "Collides through the group's Merged Collider")
 
 
-class RESOBUILD_PT_object(_Sub, bpy.types.Panel):
+class RESOBUILD_PT_object(_Panel, bpy.types.Panel):
     bl_label = "Object"
 
     @classmethod
@@ -176,7 +176,7 @@ def draw_materials(layout, context):
                 op.setting, op.value, op.source = "reso_pan", True, m.name
 
 
-class RESOBUILD_PT_materials(_Sub, bpy.types.Panel):
+class RESOBUILD_PT_materials(_Panel, bpy.types.Panel):
     bl_label = "Materials"
 
     @classmethod
@@ -190,7 +190,7 @@ class RESOBUILD_PT_materials(_Sub, bpy.types.Panel):
 
 
 # ----------------------------------------------------------------------------------------------- terrain
-class RESOBUILD_PT_terrain(_Sub, bpy.types.Panel):
+class RESOBUILD_PT_terrain(_Panel, bpy.types.Panel):
     bl_label = "Terrain"
 
     def draw_header(self, context):
@@ -217,15 +217,13 @@ class RESOBUILD_PT_terrain(_Sub, bpy.types.Panel):
         layout.operator("resobuild.add_terrain", icon="RNDCURVE")
 
 
-class _TerrainSub(_Sub):
-    bl_parent_id = "RESOBUILD_PT_terrain"
-
+class _TerrainPanel(_Panel):
     @classmethod
     def poll(cls, context):
         return _is_terrain(context.active_object)
 
 
-class RESOBUILD_PT_surface(_TerrainSub, bpy.types.Panel):
+class RESOBUILD_PT_surface(_TerrainPanel, bpy.types.Panel):
     bl_label = "Surface Layers"
 
     def draw(self, context):
@@ -233,7 +231,7 @@ class RESOBUILD_PT_surface(_TerrainSub, bpy.types.Panel):
         surface.draw(self.layout, context.active_object)
 
 
-class RESOBUILD_PT_overlay(_TerrainSub, bpy.types.Panel):
+class RESOBUILD_PT_overlay(_TerrainPanel, bpy.types.Panel):
     bl_label = "Terrain Overlay"
     bl_options = {"DEFAULT_CLOSED"}
 
@@ -243,7 +241,7 @@ class RESOBUILD_PT_overlay(_TerrainSub, bpy.types.Panel):
 
 
 # ----------------------------------------------------------------------------------------------- scatter
-class RESOBUILD_PT_scatter(_Sub, bpy.types.Panel):
+class RESOBUILD_PT_scatter(_Panel, bpy.types.Panel):
     bl_label = "Scatter Layer"
 
     @classmethod

@@ -426,7 +426,6 @@ class RESOBUILD_PT_diagnostics(bpy.types.Panel):
     bl_region_type = "UI"
     bl_category = "ResoBuild"
     bl_label = "Diagnostics"
-    bl_parent_id = "RESOBUILD_PT_panel"
     bl_options = {"DEFAULT_CLOSED"}
 
     def draw_header(self, context):
