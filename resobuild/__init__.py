@@ -21,6 +21,8 @@ if bpy is not None:
     from bpy.app.handlers import persistent
     from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 
+    from . import terrain
+
     def run_sync(context, force=False):
         """Sync the scene's chosen collection; returns (ok, message)."""
         from . import sync
@@ -121,7 +123,9 @@ if bpy is not None:
         bl_description = ("Sculptable low-poly terrain: noise height, terraces, flat shading, pixel UVs, "
                           "ground/cliff materials by slope. Tweak it in the modifier panel")
         bl_options = {"REGISTER", "UNDO"}
-        size: FloatProperty(name="Size", default=64.0, min=1.0, unit="LENGTH", description="Width and depth")
+        shape: EnumProperty(name="Shape", items=terrain.SHAPES, default="SQUARE")
+        size: FloatProperty(name="Size", default=64.0, min=1.0, unit="LENGTH",
+                            description="Width and depth (the diameter of a round terrain)")
         cell: FloatProperty(name="Cell", default=1.0, min=0.05, unit="LENGTH",
                             description="Grid spacing; one quad per cell")
         chunk: FloatProperty(name="Chunk Size", default=16.0, min=0.0, unit="LENGTH",
@@ -139,11 +143,11 @@ if bpy is not None:
             ("NONE", "Modifier noise only", "No layer stack; the modifier's own noise shapes the terrain")])
 
         def execute(self, context):
-            from . import stack, surface, terrain
+            from . import stack, surface
             if context.mode != "OBJECT":
                 bpy.ops.object.mode_set(mode="OBJECT")
             obj = terrain.add_terrain(context, self.size, self.cell, self.chunk, self.px, self.height, self.terrace,
-                                      self.seed, self.tile)
+                                      self.seed, self.tile, round_=self.shape == "ROUND")
             surface.add_default_layers(obj, self.px)
             if self.preset != "NONE":
                 obj.reso_stack.seed = int(self.seed)
@@ -289,6 +293,8 @@ if bpy is not None:
         _prop(T.Object, "reso_chunk", FloatProperty(name="Chunk Size", default=0.0, min=0.0, unit="LENGTH",
               description="Split this mesh into chunks of this size in Resonite (0: one mesh). Edits then "
                           "re-send only the chunks they touch, and Resonite can cull chunks out of view"))
+        _prop(T.Object, "reso_round", BoolProperty(name="Round Terrain", options={"HIDDEN"},
+              description="This terrain's base grid is a disc (set by Add Terrain and Resize Terrain)"))
         _prop(T.Object, "reso_lod", IntProperty(name="LOD Levels", default=0, min=0, max=2,
               description="Coarser copies for distance. Chunked: of each chunk (1 = chunk/8 grid, 2 = also chunk/4). "
                           "Otherwise: of the whole object, also where a scatter layer places it"))

@@ -268,17 +268,43 @@ def placeholder_materials(px: int):
 
 
 # ------------------------------------------------------------------------------------------- object
-def grid_mesh(name, size, cell):
-    n = max(1, round(size / cell))
-    xs = (np.arange(n + 1) - n / 2) * cell
-    gx, gy = np.meshgrid(xs, xs)
-    verts = np.stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)], axis=1)
-    i = np.arange(n)
-    a = (i[None, :] + (n + 1) * i[:, None]).ravel()
-    faces = np.stack([a, a + 1, a + n + 2, a + n + 1], axis=1)
+SHAPES = [("SQUARE", "Square", "A rectangular grid"),
+          ("ROUND", "Round", "A disc with a smooth rim (an oval when width and depth differ)")]
+
+
+def grid_points(width, depth, cell, round_=False):
+    """The base grid around (0, 0): (n, 2) points and (m, 4) quads, one per cell.
+
+    round_: a disc (an ellipse when width and depth differ). It keeps the cells whose centre is inside and moves the
+    vertices on their outline onto the curve; everything inside stays on the regular grid. Its cell counts are even,
+    so the rim touches all four sides of its bounds and the bounds stay a whole number of cells."""
+    if round_:
+        nx, ny = (2 * max(1, round(s / cell / 2)) for s in (width, depth))
+    else:
+        nx, ny = (max(1, round(s / cell)) for s in (width, depth))
+    gx, gy = np.meshgrid((np.arange(nx + 1) - nx / 2) * cell, (np.arange(ny + 1) - ny / 2) * cell)
+    pts = np.stack([gx.ravel(), gy.ravel()], axis=1)
+    i, j = np.meshgrid(np.arange(nx), np.arange(ny))
+    a = (j * (nx + 1) + i).ravel()
+    faces = np.stack([a, a + 1, a + nx + 2, a + nx + 1], axis=1)
+    if not round_:
+        return pts, faces
+    radii = np.array([nx, ny]) * cell / 2
+    centres = pts[faces].mean(axis=1) / radii
+    faces = faces[(centres ** 2).sum(axis=1) < 1.0]
+    uses = np.bincount(faces.ravel(), minlength=len(pts))
+    rim = (uses > 0) & (uses < 4)  # inside the disc every vertex has 4 cells
+    unit = pts[rim] / radii
+    pts[rim] = unit / np.linalg.norm(unit, axis=1, keepdims=True) * radii
+    index = np.cumsum(uses > 0) - 1
+    return pts[uses > 0], index[faces]
+
+
+def quad_mesh(name, co, faces):
+    """A mesh from (n, 3) points and (m, 4) quads."""
     me = bpy.data.meshes.new(name)
-    me.vertices.add(len(verts))
-    me.vertices.foreach_set("co", verts.astype(np.float32).ravel())
+    me.vertices.add(len(co))
+    me.vertices.foreach_set("co", np.asarray(co, np.float32).ravel())
     me.loops.add(faces.size)
     me.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
     me.polygons.add(len(faces))
@@ -288,8 +314,15 @@ def grid_mesh(name, size, cell):
     return me
 
 
-def add_terrain(context, size=64.0, cell=1.0, chunk=16.0, px=16, height=20.0, terrace=2.0, seed=0.0, tile=1.0):
-    me = grid_mesh("Terrain", size, cell)
+def grid_mesh(name, size, cell, round_=False, depth=None):
+    """A flat grid of size x depth metres (depth: default size) around the origin."""
+    pts, faces = grid_points(size, depth or size, cell, round_)
+    return quad_mesh(name, np.column_stack([pts, np.zeros(len(pts))]), faces)
+
+
+def add_terrain(context, size=64.0, cell=1.0, chunk=16.0, px=16, height=20.0, terrace=2.0, seed=0.0, tile=1.0,
+                round_=False):
+    me = grid_mesh("Terrain", size, cell, round_)
     obj = bpy.data.objects.new("Terrain", me)
     (context.collection or context.scene.collection).objects.link(obj)
     ground, cliff = placeholder_materials(px)
@@ -302,6 +335,7 @@ def add_terrain(context, size=64.0, cell=1.0, chunk=16.0, px=16, height=20.0, te
             val = {"Height": height, "Terrace Step": terrace, "Seed": seed, "Tile Size": tile}.get(item.name)
             if val is not None:
                 mod[item.identifier] = val
+    _set(obj, "reso_round", round_)  # Resize Terrain and the water keep the shape
     _set(obj, "reso_chunk", chunk)
     _set(obj, "reso_lod", 2)  # coarser copies of each chunk for distance
     _set(obj, "reso_collider", "mesh")

@@ -55,7 +55,8 @@ rebuild or remove, imports assets, garbage-collects, and keeps the in-memory cha
 [The sync model](#the-sync-model).
 
 **`terrain`**: the shared `ResoBuild Terrain` Geometry Nodes group (adds modifier noise and `rb_height`, terrace
-snap, flat shading, per-face UVs, ground/cliff material index), the base grid mesh, seeded placeholder pixel
+snap, flat shading, per-face UVs, ground/cliff material index), the base grid mesh (square, or round: the cells
+whose centre is inside the disc, with the outline's vertices moved onto the circle; `obj.reso_round`), seeded placeholder pixel
 tiles and materials, and `add_terrain()`, which sets the terrain's sync defaults (chunk size, 2 LOD levels, mesh
 collider).
 
@@ -69,7 +70,7 @@ overlap aprons and feathered blending.
 **`stack`**: the terrain layer stack (`obj.reso_stack`): 14 layer types, blend modes, masks, the five presets,
 generation (writes `rb_*` attributes onto the base grid), change detection by parameter hash, resizing (a new
 base grid around the same centre, sculpted heights resampled bilinearly, or by raycast when the grid isn't
-regular; then regenerate, surface rebuild and `water.resize_water`), and its UI.
+regular, as a round one never is; then regenerate, surface rebuild and `water.resize_water`), and its UI.
 
 **`surface`**: surface layers (`obj.reso_surface`): an ordered list of materials with height, slope and
 attribute-mask rules plus noise breakup, and per-layer paint and erase brush collections (under `RB Brushes`,

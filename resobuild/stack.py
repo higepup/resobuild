@@ -25,6 +25,7 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProp
                        PointerProperty, StringProperty)
 
 from . import heightfield as hf
+from . import terrain as terrain_mod
 
 TYPES = [
     ("FBM", "Noise (fBm)", "Rolling noise hills"),
@@ -474,10 +475,18 @@ class RESOBUILD_UL_stack(bpy.types.UIList):
 
 # ------------------------------------------------------------------------------------------- resize
 def grid_cell(obj) -> float:
-    """The base grid's spacing (the most common gap between neighbouring vertex x positions)."""
+    """The base grid's spacing: the usual length of the edges along X or Y (a round grid's rim is off the grid), or
+    without any the usual gap between neighbouring vertex x positions."""
     me = obj.data
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
+    ev = np.empty(len(me.edges) * 2, np.int32)
+    me.edges.foreach_get("vertices", ev)
+    ev = ev.reshape(-1, 2)
+    d = np.sort(np.abs(co.reshape(-1, 3)[ev[:, 0], :2] - co.reshape(-1, 3)[ev[:, 1], :2]), axis=1)
+    along = d[(d[:, 0] < 1e-4) & (d[:, 1] > 1e-4), 1]
+    if len(along):
+        return float(np.round(np.median(along), 6))
     xs = np.unique(np.round(co[0::3], 4))
     gaps = np.diff(xs)
     gaps = gaps[gaps > 1e-4]
@@ -513,44 +522,42 @@ def _base_heights(me, x, y, cell):
     bvh = BVHTree.FromPolygons([tuple(v) for v in co], [tuple(p.vertices) for p in me.polygons])
     top = co[:, 2].max() + 1.0
     out = np.zeros(len(x))
+    mx, my = (co[:, 0].min() + co[:, 0].max()) / 2, (co[:, 1].min() + co[:, 1].max()) / 2
     for k, (px, py) in enumerate(zip(x, y)):
-        hit = bvh.ray_cast(Vector((px, py, top)), Vector((0, 0, -1)))
-        if hit[0] is not None:
-            out[k] = hit[0].z
+        # a point on a round rim can fall just outside the old outline: retry a little closer to the centre
+        dist = max(math.hypot(px - mx, py - my), 1e-9)
+        for step in (0.0, 0.01 * cell, 0.3 * cell):
+            f = 1.0 - min(step / dist, 1.0)
+            hit = bvh.ray_cast(Vector((mx + (px - mx) * f, my + (py - my) * f, top)), Vector((0, 0, -1)))
+            if hit[0] is not None:
+                out[k] = hit[0].z
+                break
     return out
 
 
-def resize(obj, width: float, depth: float, cell: float | None = None) -> dict:
+def resize(obj, width: float, depth: float, cell: float | None = None, round_: bool | None = None) -> dict:
     """Rebuild the base grid at width x depth metres around the same centre, keeping your sculpting where the old
     grid was (unstretched; new ground is flat before the layers run). cell: grid spacing, default the current one.
+    round_: a disc (True) or a rectangle (False), default the current shape.
     Then regenerates the layers, rebuilds the surface layers and resizes the terrain's water."""
     old = obj.data
     x0, y0, sx, sy = _bounds(obj)
     cx, cy = x0 + sx / 2, y0 + sy / 2
     old_cell = grid_cell(obj)
     cell = cell or old_cell
-    nx, ny = max(1, round(width / cell)), max(1, round(depth / cell))
-    gx, gy = np.meshgrid(cx + (np.arange(nx + 1) - nx / 2) * cell, cy + (np.arange(ny + 1) - ny / 2) * cell)
-    x, y = gx.ravel(), gy.ravel()
+    if round_ is None:
+        round_ = bool(getattr(obj, "reso_round", False))
+    pts, faces = terrain_mod.grid_points(width, depth, cell, round_)
+    x, y = pts[:, 0] + cx, pts[:, 1] + cy
     z = _base_heights(old, x, y, old_cell)
-    i, j = np.meshgrid(np.arange(nx), np.arange(ny))
-    a = (j * (nx + 1) + i).ravel()
-    faces = np.stack([a, a + 1, a + nx + 2, a + nx + 1], axis=1)
-    me = bpy.data.meshes.new(old.name)
-    me.vertices.add(len(x))
-    me.vertices.foreach_set("co", np.stack([x, y, z], axis=1).astype(np.float32).ravel())
-    me.loops.add(faces.size)
-    me.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
-    me.polygons.add(len(faces))
-    me.polygons.foreach_set("loop_start", (np.arange(len(faces)) * 4).astype(np.int32))
-    me.update()
-    me.validate()
+    me = terrain_mod.quad_mesh(old.name, np.column_stack([x, y, z]), faces)
     for m in old.materials:
         me.materials.append(m)
     obj.data = me
+    obj.reso_round = round_
     if old.users == 0:
         bpy.data.meshes.remove(old)
-    out = {"width": nx * cell, "depth": ny * cell, "cell": cell, "faces": len(faces)}
+    out = {"width": float(np.ptp(x)), "depth": float(np.ptp(y)), "cell": cell, "faces": len(faces)}
     if obj.reso_stack.layers:
         out["generate"] = generate(obj, force=True)
     if getattr(obj, "reso_surface", None) is not None and obj.reso_surface.layers:
@@ -565,9 +572,10 @@ def resize(obj, width: float, depth: float, cell: float | None = None) -> dict:
 class RESOBUILD_OT_resize_terrain(bpy.types.Operator):
     bl_idname = "resobuild.resize_terrain"
     bl_label = "Resize Terrain"
-    bl_description = ("Make the terrain bigger or smaller around its centre. Your sculpting stays where it is, "
+    bl_description = ("Make the terrain bigger, smaller, round or square around its centre. Your sculpting stays where it is, "
                       "unstretched; then the layers regenerate and the water follows")
     bl_options = {"REGISTER", "UNDO"}
+    shape: EnumProperty(name="Shape", items=terrain_mod.SHAPES, default="SQUARE", options={"SKIP_SAVE"})
     width: FloatProperty(name="Width", default=256.0, min=1.0, unit="LENGTH", description="Size along X")
     depth: FloatProperty(name="Depth", default=256.0, min=1.0, unit="LENGTH", description="Size along Y")
     cell: FloatProperty(name="Cell", default=1.0, min=0.05, unit="LENGTH",
@@ -582,18 +590,25 @@ class RESOBUILD_OT_resize_terrain(bpy.types.Operator):
         obj = context.active_object
         _, _, sx, sy = _bounds(obj)
         self.width, self.depth, self.cell = sx, sy, grid_cell(obj)
+        self.shape = "ROUND" if obj.reso_round else "SQUARE"
         return context.window_manager.invoke_props_dialog(self)
 
     def draw(self, context):
         col = self.layout.column()
+        col.row().prop(self, "shape", expand=True)
         col.prop(self, "width")
         col.prop(self, "depth")
         col.prop(self, "cell")
         faces = round(self.width / self.cell) * round(self.depth / self.cell)
+        if self.shape == "ROUND":
+            faces = round(faces * math.pi / 4)
         col.label(text=f"{faces:,} faces", icon="ERROR" if faces > 2_000_000 else "INFO")
 
     def execute(self, context):
-        st = resize(context.active_object, self.width, self.depth, self.cell)
+        obj = context.active_object
+        # called from a script without a shape: keep the terrain's
+        round_ = self.shape == "ROUND" if self.properties.is_property_set("shape") else None
+        st = resize(obj, self.width, self.depth, self.cell, round_)
         self.report({"INFO"}, f"Terrain is now {st['width']:g} x {st['depth']:g} m ({st['faces']:,} faces)"
                     + (f", {st['water']} water plane(s) resized" if st["water"] else ""))
         return {"FINISHED"}
@@ -698,7 +713,7 @@ def draw(layout, obj):
     r = box.row(align=True)
     r.operator("resobuild.stack_generate", icon="FILE_REFRESH")
     r.prop(s, "auto", toggle=True)
-    box.operator("resobuild.resize_terrain", icon="FULLSCREEN_ENTER")
+    box.operator("resobuild.resize_terrain", text="Size and Shape...", icon="FULLSCREEN_ENTER")
     r = box.row(align=True)
     r.prop(s, "preview_upto", toggle=True, icon="HIDE_OFF")
     if s.preview_upto:

@@ -44,9 +44,12 @@ def _water_mesh(terrain, margin: float = 0.0):
     else:
         corners = np.array([list(c) for c in terrain.bound_box])
         lo, hi = corners.min(axis=0), corners.max(axis=0)
-    size = float(max(hi[0] - lo[0], hi[1] - lo[1]) + 2 * margin)
+    width, depth = float(hi[0] - lo[0] + 2 * margin), float(hi[1] - lo[1] + 2 * margin)
     cell = max(1.0, float(getattr(terrain, "reso_chunk", 0.0) or 16.0))
-    me = terrain_mod.grid_mesh("Water", size, cell)
+    if getattr(terrain, "reso_round", False):  # cells small enough for the rim to follow the terrain's
+        me = terrain_mod.grid_mesh("Water", width, max(width, depth) / 64, True, depth)
+    else:
+        me = terrain_mod.grid_mesh("Water", max(width, depth), cell)
     # UVs: one tile per metre, from above
     me.uv_layers.new(name="UVMap")
     co = np.empty(len(me.vertices) * 3, np.float32)

@@ -122,10 +122,8 @@ def grid(obj) -> Grid:
     co = np.empty(len(me.vertices) * 3, np.float32)
     me.vertices.foreach_get("co", co)
     co = co.reshape(-1, 3)
-    xs = np.unique(np.round(co[:, 0], 4))
-    gaps = np.diff(xs)
-    gaps = gaps[gaps > 1e-4]
-    cell = float(np.median(gaps)) if len(gaps) else 1.0  # like stack.grid_cell
+    from . import stack
+    cell = stack.grid_cell(obj)
     x0, y0 = float(co[:, 0].min()), float(co[:, 1].min())
     nx = max(1, int(round((float(co[:, 0].max()) - x0) / cell)))
     ny = max(1, int(round((float(co[:, 1].max()) - y0) / cell)))

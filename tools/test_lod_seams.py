@@ -135,5 +135,6 @@ run_case("canyon strata", preset="CANYON", size=96)
 run_case("modifier noise, terrace 2 m", preset="NONE")
 run_case("eroded, 2 m cell, 64 m chunks", preset="MOUNTAINS", size=256, cell=2.0, chunk=64.0)
 run_case("off-grid chunks (1.5 m cell, 20 m chunks)", preset="PLATEAUS", size=60, cell=1.5, chunk=20.0)
+run_case("round terrain", preset="PLATEAUS", shape="ROUND")
 
 print("RESULT " + ("PASS" if not failures else f"FAIL {failures}"))
